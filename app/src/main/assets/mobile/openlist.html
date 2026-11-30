@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#17052f">
+  <title>麦动 KTV · OpenList 网盘配置</title>
+  <link rel="stylesheet" href="/mobile/app.css">
+  <link rel="stylesheet" href="/mobile/logo.css">
+  <link rel="stylesheet" href="/mobile/openlist.css">
+</head>
+<body>
+  <div class="aurora aurora-one"></div><div class="aurora aurora-two"></div><div class="mesh"></div>
+  <div class="app-shell openlist-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark"><img src="/res/drawable-nodpi/ktv_logo.png" alt="麦动 KTV"></div>
+        <div><h1>麦动 <em>KTV</em></h1><p><span></span>OpenList 网盘扫码配置</p></div>
+      </div>
+      <a class="queue-badge openlist-back" href="/mobile"><span>手机点歌</span></a>
+    </header>
+    <main class="openlist-main">
+      <div class="page-heading"><div><p>CLOUD STORAGE</p><h2>配置 OpenList 网盘</h2></div><span>局域网下发</span></div>
+      <form id="openlistForm" class="glass-card openlist-form">
+        <label class="openlist-field">
+          <span>服务地址</span>
+          <input id="server" type="url" autocomplete="off" placeholder="http://192.168.1.10:5244" required>
+        </label>
+        <label class="openlist-field">
+          <span>访问令牌 <small id="tokenHint"></small></span>
+          <input id="token" type="password" autocomplete="off" placeholder="访客访问可留空">
+        </label>
+        <label class="openlist-field">
+          <span>歌曲目录</span>
+          <input id="root" type="text" autocomplete="off" placeholder="/KTV" value="/">
+        </label>
+        <label class="openlist-field">
+          <span>目录密码 <small id="passwordHint"></small></span>
+          <input id="password" type="password" autocomplete="off" placeholder="无密码可留空">
+        </label>
+        <button id="submitBtn" type="submit" class="more openlist-submit" disabled>连接并保存</button>
+        <p id="statusMsg" class="openlist-status"></p>
+      </form>
+    </main>
+  </div>
+  <div id="toast"></div>
+  <script src="/mobile/openlist.js"></script>
+</body>
+</html>

@@ -111,44 +111,59 @@ class SongLibrary {
     @Synchronized fun allSongs(): List<Song> = (localSongs + cloudSongs + remoteSongs).distinctBy { KtvStore.stableId(it) }
 
     internal fun localCatalogNumbers(): Set<String> =
-        allSongs().asSequence().filter { it.hasLocalFile() }
+        allSongs().asSequence().filter { it.hasLocalFile() || it.isOpenList() }
             .mapNotNull { it.sourceSongNumber?.takeIf(String::isNotBlank) }.toSet()
+
+    internal fun attachLocalPaths(songs: List<Song>): List<Song> {
+        if (songs.isEmpty()) return songs
+        val snapshot = synchronized(this) { (localSongs + cloudSongs).distinctBy { KtvStore.stableId(it) } }
+        return attachPaths(songs, snapshot)
+    }
+
+    companion object {
+        internal fun attachPaths(songs: List<Song>, sources: List<Song>): List<Song> {
+            if (songs.isEmpty() || sources.isEmpty()) return songs
+            val byNumber = sources.filter { !it.sourceSongNumber.isNullOrBlank() }
+                .groupBy { it.sourceSongNumber!! }
+            songs.forEach { song ->
+                val copies = byNumber[song.sourceSongNumber] ?: return@forEach
+                val localCopy = copies.firstOrNull { it.hasLocalFile() }
+                val openListCopy = copies.firstOrNull { it.isOpenList() }
+                if (localCopy != null) {
+                    song.path = localCopy.path
+                }
+                if (openListCopy != null) {
+                    song.openListServer = openListCopy.openListServer
+                    song.openListPath = openListCopy.openListPath
+                }
+            }
+            return songs
+        }
+    }
 
     internal fun search(query: String, offset: Int, limit: Int, language: String? = null,
                         singerOnly: Boolean = false, localFirst: Boolean = false): SongSearch.Page {
         val snapshot = synchronized(this) { (localSongs + cloudSongs).distinctBy { KtvStore.stableId(it) } }
         val available = muse.isAvailable()
-        // 已按目录编号识别的文件由目录结果返回，避免重复；保留其本地播放路径。
+        // 已按目录编号识别的文件由目录结果返回，避免重复；保留其本地/网盘播放路径。
         val imported = snapshot.filter {
             (!available || it.sourceSongNumber.isNullOrBlank()) &&
                 SongSearch.matches(it, query, language, singerOnly)
         }
         val count = if (!available) 0 else if (singerOnly) muse.searchSongsBySingerKeywordCount(query)
             else muse.searchSongCount(query, language)
-        val localByNumber = snapshot.filter { !it.sourceSongNumber.isNullOrBlank() }
-            .groupBy { it.sourceSongNumber }.mapValues { (_, copies) ->
-                copies.firstOrNull { it.hasLocalFile() } ?: copies.first()
-            }
-        fun withLocalPaths(songs: List<Song>): List<Song> {
-            songs.forEach { song -> localByNumber[song.sourceSongNumber]?.let {
-                song.path = it.path
-                song.openListServer = it.openListServer
-                song.openListPath = it.openListPath
-            } }
-            return songs
-        }
         if (localFirst) {
-            val numbers = snapshot.asSequence().filter { it.hasLocalFile() }
+            val numbers = snapshot.asSequence().filter { it.hasLocalFile() || it.isOpenList() }
                 .mapNotNull { it.sourceSongNumber?.takeIf(String::isNotBlank) }.toSet()
             val localCatalog = if (!available || numbers.isEmpty()) emptyList() else
-                withLocalPaths(muse.phoneSearchSongs(query, singerOnly, 0, numbers.size, numbers, true))
+                attachLocalPaths(muse.phoneSearchSongs(query, singerOnly, 0, numbers.size, numbers, true))
             return SongSearch.localFirstPage(imported, localCatalog, count - localCatalog.size, offset, limit,
-                { it.hasLocalFile() }) { from, size ->
-                withLocalPaths(muse.phoneSearchSongs(query, singerOnly, from, size, numbers, false))
+                { it.hasLocalFile() || it.isOpenList() }) { from, size ->
+                attachLocalPaths(muse.phoneSearchSongs(query, singerOnly, from, size, numbers, false))
             }
         }
         return SongSearch.page(imported, count, offset, limit) { from, size ->
-            withLocalPaths(if (singerOnly) muse.searchSongsBySingerKeyword(query, from, size)
+            attachLocalPaths(if (singerOnly) muse.searchSongsBySingerKeyword(query, from, size)
                 else muse.searchSongs(query, from, size, language))
         }
     }

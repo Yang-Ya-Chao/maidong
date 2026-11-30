@@ -10,6 +10,45 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 
 class OpenListSupportTest {
+    @Test fun mobileSetupPairingExpiresAndOnlyAllowsOneSave() {
+        var now = 0L
+        val session = OpenListMobileSession { now }
+        assertFalse(session.startSave(""))
+        val pairing = session.open()
+        assertFalse(session.allows("0$pairing"))
+        assertTrue(session.allows(pairing))
+        assertTrue(session.startSave(pairing))
+        assertFalse(session.startSave(pairing))
+        session.releaseSave(pairing)
+        assertTrue(session.startSave(pairing))
+        var saves = 0
+        assertTrue(session.finishSave(pairing) { saves++ })
+        assertFalse(session.finishSave(pairing) { saves++ })
+        assertEquals(1, saves)
+
+        val expiring = session.open()
+        assertTrue(session.startSave(expiring))
+        now += 300_000_000_000L
+        assertFalse(session.finishSave(expiring) { saves++ })
+        assertEquals(1, saves)
+        val current = session.open()
+        session.revoke(expiring)
+        assertTrue(session.allows(current))
+        session.revoke(current)
+        assertFalse(session.allows(current))
+    }
+
+    @Test fun mobileSetupOnlyReusesCredentialsForTheSavedServer() {
+        val old = OpenListConfig("https://nas.example", "old-token", "/old", "old-password")
+        val same = old.withMobileSettings(old.server, "/new", null, null)
+        assertEquals(old.copy(root = "/new"), same)
+        val moved = old.withMobileSettings("https://new.example", "/new", null, null)
+        assertEquals("", moved.token)
+        assertEquals("", moved.password)
+        val entered = old.withMobileSettings("https://new.example", "/new", "new-token", "new-password")
+        assertEquals("new-token", entered.token)
+        assertEquals("new-password", entered.password)
+    }
     @Test fun pathsKeepChineseNamesAndRespectRootBoundary() {
         assertEquals("/KTV/周杰伦 - 晴天 #1.MKV", OpenListPaths.child("/KTV/", "周杰伦 - 晴天 #1.MKV"))
         assertTrue(OpenListPaths.media("晴天.MKV"))
@@ -153,6 +192,42 @@ class OpenListSupportTest {
             assertTrue(SongSearch.matches(restored, "歌"))
             assertTrue(SongSearch.matches(restored, "歌手", singerOnly = true))
         } finally { file.delete() }
+    }
+
+    @Test fun attachPathsEnrichesCatalogSongsWithOpenListAndLocalPaths() {
+        val localFile = java.io.File.createTempFile("maidong-local-", ".mp4").apply {
+            val bytes = ByteArray(64)
+            "ftyp".toByteArray(Charsets.US_ASCII).copyInto(bytes, 4)
+            writeBytes(bytes)
+        }
+        try {
+            val catalogNas = Song().apply { id = "igeba:song:1001"; sourceSongNumber = "1001"; title = "红尘情歌"; remote = true }
+            val catalogLocal = Song().apply { id = "igeba:song:1002"; sourceSongNumber = "1002"; title = "晴天"; remote = true }
+            val catalogOnline = Song().apply { id = "igeba:song:1003"; sourceSongNumber = "1003"; title = "在线歌"; remote = true }
+            val sources = listOf(
+                Song().apply {
+                    id = OpenListPaths.songId("http://nas:5244", "/KTV/红尘情歌.mp4")
+                    sourceSongNumber = "1001"
+                    openListServer = "http://nas:5244"
+                    openListPath = "/KTV/红尘情歌.mp4"
+                },
+                Song().apply {
+                    id = "local:1002"
+                    sourceSongNumber = "1002"
+                    path = localFile.absolutePath
+                }
+            )
+            val result = SongLibrary.attachPaths(listOf(catalogNas, catalogLocal, catalogOnline), sources)
+            assertEquals(3, result.size)
+            assertTrue(catalogNas.isOpenList())
+            assertEquals("http://nas:5244", catalogNas.openListServer)
+            assertEquals("/KTV/红尘情歌.mp4", catalogNas.openListPath)
+            assertTrue(catalogLocal.hasLocalFile())
+            assertEquals(localFile.absolutePath, catalogLocal.path)
+            assertFalse(catalogOnline.isOpenList())
+            assertFalse(catalogOnline.hasLocalFile())
+            assertTrue(IgebaCatalogBootstrapper.CATALOG_UPDATE_SUPPORTED)
+        } finally { localFile.delete() }
     }
 
     @Test fun remoteDeleteUsesExactDirectoryAndNameAndAcceptsNullData() {

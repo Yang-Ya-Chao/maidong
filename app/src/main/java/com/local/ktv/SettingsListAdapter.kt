@@ -18,6 +18,7 @@ data class SettingsEntry(
     val subtitle: String = "",
     val actionText: String = "设置",
     val checked: Boolean? = null,
+    val enabled: Boolean = true,
     val action: () -> Unit,
 )
 
@@ -29,7 +30,7 @@ class SettingsListAdapter(
     private val density = context.resources.displayMetrics.density
     private val actionIds = IntArray(entries.size) { View.generateViewId() }
     val firstActionId: Int
-        get() = actionIds.firstOrNull() ?: View.NO_ID
+        get() = entries.indexOfFirst { it.enabled }.takeIf { it >= 0 }?.let { actionIds[it] } ?: View.NO_ID
 
     override fun getCount(): Int = entries.size
     override fun getItem(position: Int): Any = entries[position]
@@ -63,53 +64,68 @@ class SettingsListAdapter(
             if (entry.checked != null) {
                 addView(Switch(context).apply {
                     id = actionIds[position]
-                    nextFocusUpId = if (position == 0 && topFocusId != View.NO_ID) {
-                        topFocusId
-                    } else {
-                        actionIds[(position - 1).coerceAtLeast(0)]
-                    }
-                    nextFocusDownId = actionIds[(position + 1).coerceAtMost(entries.lastIndex)]
+                    nextFocusUpId = prevEnabledActionId(position)
+                    nextFocusDownId = nextEnabledActionId(position)
                     isChecked = entry.checked
                     showText = false
                     setAccessibleFocus(
                         "focus:settings:${entry.title}",
                         "${entry.title}${entry.subtitle.takeIf(String::isNotEmpty)?.let { "，$it" }.orEmpty()}，${if (entry.checked) "已开启" else "已关闭"}",
                     )
-                    isFocusable = true
+                    isEnabled = entry.enabled
+                    isFocusable = entry.enabled
                     isFocusableInTouchMode = false
-                    setOnClickListener {
-                        entry.action()
-                        post { requestFocus() }
+                    alpha = if (entry.enabled) 1f else 0.45f
+                    if (entry.enabled) {
+                        setOnClickListener {
+                            entry.action()
+                            post { requestFocus() }
+                        }
                     }
                     TvFocusStyler.installAction(this)
                 }, LinearLayout.LayoutParams(dp(70), dp(42)))
             } else {
-                addView(label(entry.actionText, 16, Color.WHITE).apply {
+                addView(label(entry.actionText, 16, if (entry.enabled) Color.WHITE else Color.rgb(160, 160, 160)).apply {
                     id = actionIds[position]
-                    nextFocusUpId = if (position == 0 && topFocusId != View.NO_ID) {
-                        topFocusId
-                    } else {
-                        actionIds[(position - 1).coerceAtLeast(0)]
-                    }
-                    nextFocusDownId = actionIds[(position + 1).coerceAtMost(entries.lastIndex)]
+                    nextFocusUpId = prevEnabledActionId(position)
+                    nextFocusDownId = nextEnabledActionId(position)
                     setAccessibleFocus(
                         "focus:settings:${entry.title}",
                         "${entry.title}${entry.subtitle.takeIf(String::isNotEmpty)?.let { "，$it" }.orEmpty()}，${entry.actionText}",
                     )
                     gravity = Gravity.CENTER
                     setBackgroundResource(R.drawable.bg_btn_glass)
-                    isFocusable = true
+                    isEnabled = entry.enabled
+                    isFocusable = entry.enabled
                     isFocusableInTouchMode = false
-                    isClickable = true
-                    setOnClickListener { entry.action() }
-                    TvFocusStyler.install(this)
+                    isClickable = entry.enabled
+                    alpha = if (entry.enabled) 1f else 0.45f
+                    if (entry.enabled) {
+                        setOnClickListener { entry.action() }
+                        TvFocusStyler.install(this)
+                    }
                 }, LinearLayout.LayoutParams(dp(130), dp(33)))
             }
         }
     }
 
+    private fun prevEnabledActionId(position: Int): Int {
+        for (i in position - 1 downTo 0) {
+            if (entries[i].enabled) return actionIds[i]
+        }
+        return if (topFocusId != View.NO_ID) topFocusId else actionIds[position]
+    }
+
+    private fun nextEnabledActionId(position: Int): Int {
+        for (i in position + 1 until entries.size) {
+            if (entries[i].enabled) return actionIds[i]
+        }
+        return actionIds[position]
+    }
+
     fun requestInitialFocus(list: ListView, onTargetReady: (View) -> Unit = {}) {
-        requestFocusAt(list, 0, onTargetReady)
+        val target = entries.indexOfFirst { it.enabled }.takeIf { it >= 0 } ?: return
+        requestFocusAt(list, target, onTargetReady)
     }
 
     fun positionForMarker(marker: String): Int? {

@@ -5,19 +5,48 @@ import android.database.sqlite.SQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InterruptedIOException
 import java.util.Locale
 
-/** 目录更新只读取公开接口，失败时保留上一份 i歌霸快照。 */
+/** 目录更新按语种分片读取公开接口，失败时保留上一份 i歌霸快照。 */
 object IgebaCatalogBootstrapper {
+    const val CATALOG_UPDATE_SUPPORTED = true
     val manifestUrl: String get() = IgebaApiClient.CLOUD_URL
     private const val SIZE = 1000
     private val chars by lazy { JSONObject(CatalogAssets.pinyinChars()) }
 
-    fun fetchRemoteVersion(): String? = runCatching {
-        val r = IgebaApiClient.songs(1, 1)
-        r.getJSONArray("List").getJSONObject(0).getString("SongNumber") + ":" +
-            r.getJSONObject("Page").getString("RecordCount")
-    }.getOrNull()
+    internal data class RemoteCatalogInfo(
+        val version: String,
+        val languageCounts: Map<String, Int>,
+    )
+
+    internal fun checkRemoteCatalog(isCancelled: () -> Boolean = { false }): RemoteCatalogInfo {
+        val languages = IgebaApiClient.tags(1, 1, 2, isCancelled).distinct()
+        require(languages.isNotEmpty()) { "未获取到曲库语种目录" }
+        val counts = linkedMapOf<String, Int>()
+        val fingerprints = sortedMapOf<String, JSONArray>()
+        for (language in languages) {
+            val filter = JSONObject().put("LanguageName", language)
+            val page = readPage(IgebaApiClient.songs(1, 1, filter, isCancelled), 1)
+            check(page.rows.length() == minOf(page.total, 1)) { "语种目录响应不完整：$language" }
+            val head = if (page.total == 0) "" else rowId(page.rows.getJSONObject(0), "SongNumber")
+            counts[language] = page.total
+            fingerprints[language] = JSONArray().put(language).put(head).put(page.total)
+        }
+        check(counts.values.any { it > 0 }) { "远端曲库列表为空" }
+        val ranks = readPage(IgebaApiClient.packages(4, 1, 5, isCancelled), 1)
+        check(ranks.rows.length() == minOf(ranks.total, 5)) { "榜单目录响应不完整" }
+        val rankStamp = JSONArray().put(ranks.total)
+        repeat(ranks.rows.length()) { index ->
+            val rank = ranks.rows.getJSONObject(index)
+            rankStamp.put(JSONArray().put(rowId(rank, "RankId")).put(rank.optString("RankTitle")))
+        }
+        return RemoteCatalogInfo(JSONArray(fingerprints.values).put(rankStamp).toString(), counts)
+    }
+
+    fun checkRemoteVersion(): String = checkRemoteCatalog().version
+
+    fun fetchRemoteVersion(): String? = runCatching { checkRemoteVersion() }.getOrNull()
     fun getLocalDbVersion(): String? {
         CatalogAssets.install()
         return metadata(AppPaths.databaseFile, "remote_version")
@@ -32,97 +61,230 @@ object IgebaCatalogBootstrapper {
         } finally { db.close() }
     }
 
-    fun download(onProgress: (Int) -> Unit): Result<File> = runCatching {
+    fun download(onProgress: (Int) -> Unit): Result<File> = download(onProgress, null)
+
+    @Synchronized
+    internal fun download(
+        onProgress: (Int) -> Unit,
+        prechecked: RemoteCatalogInfo? = null,
+        isCancelled: () -> Boolean = { false },
+        onBeforeReplace: () -> Unit = {},
+        onAfterReplace: () -> Unit = {},
+    ): Result<File> = runCatching {
+        checkNotCancelled(isCancelled)
         if (!AppPaths.databaseFile.isFile) {
             CatalogAssets.install(); onProgress(100); return@runCatching AppPaths.databaseFile
         }
-        val version = fetchRemoteVersion() ?: error("无法连接新歌源目录")
+        var lastProgress = -1
+        fun report(value: Int) {
+            val clamped = value.coerceIn(0, 100)
+            if (clamped != lastProgress) {
+                lastProgress = clamped
+                onProgress(clamped)
+            }
+        }
+        val info = prechecked ?: checkRemoteCatalog(isCancelled)
+        report(1)
         val target = AppPaths.databaseFile
         val temporary = File(target.parentFile, "igeba_catalog.sync")
-        temporary.delete()
-        val db = SQLiteDatabase.openOrCreateDatabase(temporary, null)
+        fun cleanupTemporaryFiles() {
+            temporary.delete()
+            listOf("-journal", "-wal", "-shm").forEach { suffix ->
+                File(temporary.parentFile, temporary.name + suffix).delete()
+            }
+        }
+        cleanupTemporaryFiles()
         try {
-            schema(db)
-            val singerNames = linkedMapOf<String, String>()
-            db.beginTransaction()
+            val db = SQLiteDatabase.openOrCreateDatabase(temporary, null)
             try {
-                pageAll({ page -> IgebaApiClient.songs(page, SIZE) }) { row, index, page, pages ->
-                    putSong(db, row, index); onProgress((page * 55 / pages).coerceIn(0,55))
-                }
-                pageAll({ page -> IgebaApiClient.packages(1, page, SIZE) }) { row, index, _, _ ->
-                    val name = row.optString("SingerName")
-                    val mark = row.optString("Mark")
-                    val number = row.getString("SingerId")
-                    singerNames[name] = number
-                    insert(db, "source_singers", ContentValues().apply {
-                        put("number", number); put("name", name)
-                        put("region", listOf("大陆","港台","日韩","欧美").firstOrNull { it in mark } ?: "其他")
-                        put("type", when { "男" in mark -> "男"; "女" in mark -> "女"; else -> "组合" })
-                        put("pinyin", initials(name)); put("pinyin_full", fullPinyin(name))
-                        put("image_url", row.optString("MidPicture").ifBlank { row.optString("SmallPicture") })
-                        put("sort_no", index)
-                    })
-                }
-                onProgress(60)
-                val packages = mutableListOf<Pair<Int, JSONObject>>()
-                for (type in listOf(3,4)) pageAll({ p -> IgebaApiClient.packages(type, p, SIZE) }) { row, _, _, _ -> packages += type to row }
-                packages.forEachIndexed { index, (type, row) ->
-                    val number = row.getString(if (type == 3) "PlayId" else "RankId")
-                    var count = 0
-                    pageAll({ p -> IgebaApiClient.songs(p, SIZE, JSONObject().put("Package",
-                        JSONObject().put("Type",type).put("Id",number))) }) { song, order, _, _ ->
-                        putSong(db, song, 1_000_000 + index * SIZE + order)
-                        insert(db, "source_playlist_songs", ContentValues().apply {
-                            put("playlist_number",number); put("package_type",type)
-                            put("song_number",song.getString("SongNumber")); put("sort_no",order)
-                        })
-                        count++
-                    }
-                    insert(db,"source_playlists",ContentValues().apply {
-                        put("number",number); put("package_type",type)
-                        put("name",row.optString(if(type==3) "PlayTitle" else "RankTitle"))
-                        put("picture",row.optString("Picture")); put("description",row.optString("Description"))
-                        put("sort_no",index); put("song_count",count)
-                    })
-                    onProgress(60 + (index + 1) * 30 / packages.size.coerceAtLeast(1))
-                }
-                db.rawQuery("SELECT number,singer FROM source_songs",null).use { c ->
-                    while(c.moveToNext()) {
-                        val name=c.getString(1)
-                        (listOf(name) + name.split(Regex("[/、&]+"))).distinct().forEach { part ->
-                            singerNames[part.trim()]?.let { id -> insert(db,"source_singer_songs",ContentValues().apply {
-                                put("singer_number",id); put("song_number",c.getString(0))
-                            }) }
+                runCatching { db.execSQL("PRAGMA temp_store=MEMORY") }
+                schema(db)
+                val singerNames = linkedMapOf<String, String>()
+                db.beginTransaction()
+                try {
+                    var songOrder = 0
+                    val languageCount = info.languageCounts.size
+                    info.languageCounts.entries.forEachIndexed { langIndex, (language, expectedCount) ->
+                        val filter = JSONObject().put("LanguageName", language)
+                        pageAll(
+                            request = { page -> IgebaApiClient.songs(page, SIZE, filter, isCancelled) },
+                            isCancelled = isCancelled,
+                            key = "SongNumber",
+                            expectedCount = expectedCount,
+                        ) { row, _, page, pages ->
+                            putSong(db, row, songOrder++)
+                            val fraction = (langIndex + page.toDouble() / pages) / languageCount
+                            report((fraction * 55.0).toInt().coerceIn(1, 55))
                         }
                     }
+                    report(55)
+                    pageAll({ page -> IgebaApiClient.packages(1, page, SIZE, isCancelled) }, isCancelled, "SingerId") { row, index, _, _ ->
+                        val name = row.optString("SingerName")
+                        val mark = row.optString("Mark")
+                        val number = row.getString("SingerId")
+                        singerNames[name] = number
+                        insert(db, "source_singers", ContentValues().apply {
+                            put("number", number); put("name", name)
+                            put("region", listOf("大陆","港台","日韩","欧美").firstOrNull { it in mark } ?: "其他")
+                            put("type", when { "男" in mark -> "男"; "女" in mark -> "女"; else -> "组合" })
+                            put("pinyin", initials(name)); put("pinyin_full", fullPinyin(name))
+                            put("image_url", row.optString("MidPicture").ifBlank { row.optString("SmallPicture") })
+                            put("sort_no", index)
+                        })
+                    }
+                    report(60)
+                    val packages = mutableListOf<Pair<Int, JSONObject>>()
+                    for (type in listOf(3, 4)) {
+                        val key = if (type == 3) "PlayId" else "RankId"
+                        pageAll({ page -> IgebaApiClient.packages(type, page, SIZE, isCancelled) }, isCancelled, key) { row, _, _, _ ->
+                            packages += type to row
+                        }
+                    }
+                    packages.forEachIndexed { index, (type, row) ->
+                        val number = row.getString(if (type == 3) "PlayId" else "RankId")
+                        var count = 0
+                        val filter = JSONObject().put("Package", JSONObject().put("Type", type).put("Id", number))
+                        val previousIds: (() -> Set<String>)? = if (type == 3) {
+                            { previousPlaylistSongs(target, number) }
+                        } else null
+                        pageAll(
+                            request = { page -> IgebaApiClient.songs(page, SIZE, filter, isCancelled) },
+                            isCancelled = isCancelled,
+                            key = "SongNumber",
+                            previousSinglePageIds = previousIds,
+                        ) { song, order, _, _ ->
+                            putSong(db, song, 1_000_000 + index * SIZE + order)
+                            insert(db, "source_playlist_songs", ContentValues().apply {
+                                put("playlist_number",number); put("package_type",type)
+                                put("song_number",song.getString("SongNumber")); put("sort_no",order)
+                            })
+                            count++
+                        }
+                        insert(db,"source_playlists",ContentValues().apply {
+                            put("number",number); put("package_type",type)
+                            put("name",row.optString(if(type==3) "PlayTitle" else "RankTitle"))
+                            put("picture",row.optString("Picture")); put("description",row.optString("Description"))
+                            put("sort_no",index); put("song_count",count)
+                        })
+                        report(60 + (index + 1) * 30 / packages.size.coerceAtLeast(1))
+                    }
+                    checkNotCancelled(isCancelled)
+                    db.rawQuery("SELECT number,singer FROM source_songs",null).use { c ->
+                        while(c.moveToNext()) {
+                            checkNotCancelled(isCancelled)
+                            val name=c.getString(1)
+                            (listOf(name) + name.split(Regex("[/、&]+"))).distinct().forEach { part ->
+                                singerNames[part.trim()]?.let { id -> insert(db,"source_singer_songs",ContentValues().apply {
+                                    put("singer_number",id); put("song_number",c.getString(0))
+                                }) }
+                            }
+                        }
+                    }
+                    insert(db,"meta",ContentValues().apply { put("key","provider"); put("value","igeba") })
+                    insert(db,"meta",ContentValues().apply { put("key","schema_version"); put("value","1") })
+                    insert(db,"meta",ContentValues().apply { put("key","remote_version"); put("value",info.version) })
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+                checkNotCancelled(isCancelled)
+                db.rawQuery("PRAGMA integrity_check", null).use {
+                    check(it.moveToFirst() && it.getString(0) == "ok") { "新目录校验失败" }
                 }
-                insert(db,"meta",ContentValues().apply { put("key","provider"); put("value","igeba") })
-                insert(db,"meta",ContentValues().apply { put("key","schema_version"); put("value","1") })
-                insert(db,"meta",ContentValues().apply { put("key","remote_version"); put("value",version) })
-                db.setTransactionSuccessful()
-            } finally { db.endTransaction() }
-            db.rawQuery("PRAGMA integrity_check",null).use { check(it.moveToFirst() && it.getString(0)=="ok") { "新目录校验失败" } }
-            onProgress(95)
-        } catch (error: Throwable) {
-            db.close(); temporary.delete(); throw error
-        } finally { if(db.isOpen) db.close() }
-        val backup=File(target.parentFile,"igeba_catalog.previous")
-        backup.delete()
-        check(target.renameTo(backup)) { "无法暂存上一份新目录" }
-        if(!temporary.renameTo(target)) { backup.renameTo(target); error("无法安装新目录") }
-        backup.delete(); onProgress(100); target
+            } finally {
+                db.close()
+            }
+
+            report(95)
+            synchronized(CatalogAssets) {
+                checkNotCancelled(isCancelled)
+                onBeforeReplace()
+                val backup = CatalogAssets.catalogBackupFile
+                check(!backup.exists() || backup.delete()) { "无法清理上次更新的备份" }
+                check(target.renameTo(backup)) { "无法暂存上一份曲库" }
+                try {
+                    check(temporary.renameTo(target)) { "无法安装新曲库" }
+                    onAfterReplace()
+                } catch (error: Throwable) {
+                    check(backup.renameTo(target)) { "无法恢复原曲库，备份仍保留：${backup.name}" }
+                    throw error
+                }
+                backup.delete()
+            }
+        } finally {
+            cleanupTemporaryFiles()
+        }
+        report(100)
+        target
     }
 
-    private fun pageAll(request: (Int)->JSONObject, consume: (JSONObject,Int,Int,Int)->Unit) {
-        var page=1; var pages=1
-        do {
-            val result=request(page)
-            pages=result.optJSONObject("Page")?.optInt("PageCount",1)?.coerceAtLeast(1) ?: 1
-            val list=result.getJSONArray("List")
-            repeat(list.length()) { consume(list.getJSONObject(it),(page-1)*SIZE+it,page,pages) }
-            page++
-        } while(page<=pages)
+    private fun previousPlaylistSongs(file: File, number: String): Set<String> =
+        SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery(
+                "SELECT song_number FROM source_playlist_songs WHERE package_type = 3 AND playlist_number = ?",
+                arrayOf(number),
+            ).use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+        }
+
+    private data class CatalogPage(val rows: JSONArray, val pages: Int, val total: Int)
+
+    private fun readPage(response: JSONObject, page: Int): CatalogPage {
+        val paging = response.optJSONObject("Page")
+        val rows = response.optJSONArray("List")
+        check(paging != null && rows != null) { "曲库第 $page 页缺少列表或分页信息" }
+        val total = paging.optInt("RecordCount", -1)
+        val pages = paging.optInt("PageCount", -1)
+        check(total >= 0 && (if (total == 0) pages in 0..1 else pages in 1..total)) {
+            "曲库第 $page 页的分页信息无效"
+        }
+        check(paging.optInt("PageNo", page) == page) { "曲库返回了错误的页码" }
+        return CatalogPage(rows, pages.coerceAtLeast(1), total)
     }
+
+    private fun rowId(row: JSONObject, key: String): String {
+        val id = row.optString(key)
+        check(!row.isNull(key) && id.isNotBlank()) { "曲库条目缺少编号：$key" }
+        return id
+    }
+
+    internal fun pageAll(
+        request: (Int) -> JSONObject,
+        isCancelled: () -> Boolean,
+        key: String,
+        expectedCount: Int? = null,
+        previousSinglePageIds: (() -> Set<String>)? = null,
+        consume: (JSONObject, Int, Int, Int) -> Unit,
+    ) {
+        checkNotCancelled(isCancelled)
+        val first = readPage(request(1), 1)
+        check(expectedCount == null || expectedCount == first.total) { "曲库检查后已变化，请重新更新" }
+        val seen = hashSetOf<String>()
+        for (page in 1..first.pages) {
+            checkNotCancelled(isCancelled)
+            val result = if (page == 1) first else readPage(request(page), page)
+            check(result.pages == first.pages && result.total == first.total) { "曲库分页数据已变化，请重新更新" }
+            check(result.rows.length() > 0 || first.total == 0) { "曲库第 $page 页意外为空" }
+            repeat(result.rows.length()) { index ->
+                checkNotCancelled(isCancelled)
+                val row = result.rows.getJSONObject(index)
+                check(seen.add(rowId(row, key))) { "曲库第 $page 页存在重复条目" }
+                check(seen.size <= first.total) { "曲库分页条目数超出声明数量" }
+                consume(row, seen.size - 1, page, first.pages)
+            }
+            if (page < first.pages) Thread.sleep(30)
+        }
+        // Some public playlists overstate the count by one. Require the complete previous membership.
+        val unchangedPlaylist = first.pages == 1 && first.total - seen.size == 1 &&
+            previousSinglePageIds?.invoke() == seen
+        check(seen.size == first.total || unchangedPlaylist) {
+            "曲库分页条目数不完整：实际 ${seen.size}，应有 ${first.total}"
+        }
+    }
+
+    private fun checkNotCancelled(isCancelled: () -> Boolean) {
+        if (isCancelled()) throw InterruptedIOException("已取消曲库更新")
+    }
+
     private fun insert(db: SQLiteDatabase, table: String, values: ContentValues) {
         db.insertWithOnConflict(table,null,values,SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -155,5 +317,26 @@ object IgebaCatalogBootstrapper {
             "CREATE INDEX song_filename ON source_songs(filename)",
             "CREATE INDEX playlist_song ON source_playlist_songs(song_number,package_type)"
         ).forEach(db::execSQL)
+    }
+}
+
+internal class CatalogUpdateRun {
+    private enum class Phase { FETCHING, CANCELLED, INSTALLING }
+
+    @Volatile private var phase = Phase.FETCHING
+    val cancelled: Boolean get() = phase == Phase.CANCELLED
+    val installing: Boolean get() = phase == Phase.INSTALLING
+
+    @Synchronized
+    fun cancel(): Boolean {
+        if (phase != Phase.FETCHING) return false
+        phase = Phase.CANCELLED
+        return true
+    }
+
+    @Synchronized
+    fun beginInstall() {
+        if (cancelled) throw InterruptedIOException("已取消曲库更新")
+        phase = Phase.INSTALLING
     }
 }

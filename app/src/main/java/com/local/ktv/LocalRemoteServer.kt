@@ -157,9 +157,12 @@ class LocalRemoteServer(private val context: Context) {
                 val body = String(bodyBytes, 0, offset, Charsets.UTF_8)
                 val response = when {
                     path == "/" || path == "/mobile" || path == "/mobile/" -> asset("mobile/index.html", "text/html; charset=utf-8")
+                    path == "/openlist" || path == "/openlist/" -> asset("mobile/openlist.html", "text/html; charset=utf-8")
                     path == "/mobile/app.css" -> asset("mobile/app.css", "text/css; charset=utf-8")
                     path == "/mobile/logo.css" -> asset("mobile/logo.css", "text/css; charset=utf-8")
+                    path == "/mobile/openlist.css" -> asset("mobile/openlist.css", "text/css; charset=utf-8")
                     path == "/mobile/app.js" -> asset("mobile/app.js", "application/javascript; charset=utf-8")
+                    path == "/mobile/openlist.js" -> asset("mobile/openlist.js", "application/javascript; charset=utf-8")
                     path == "/res/drawable-nodpi/ktv_logo.png" -> logoAsset()
                     path.startsWith("/api/v1/") -> callback?.handle(method, path, query, body)
                         ?: ApiResponse(503, error("NOT_READY", "服务尚未准备完成"))

@@ -1,0 +1,12 @@
+.openlist-shell{padding-bottom:32px}
+.openlist-back{text-decoration:none}
+.openlist-main{padding:8px 18px 24px}
+.openlist-form{padding:18px;display:flex;flex-direction:column;gap:14px}
+.openlist-field{display:flex;flex-direction:column;gap:8px;font-size:13px;color:#e9dfef}
+.openlist-field small{color:var(--muted);font-size:11px;margin-left:6px}
+.openlist-field input{height:46px;padding:0 14px;border-radius:14px;border:1px solid rgba(255,255,255,.14);background:rgba(9,1,18,.42);color:#fff;outline:none}
+.openlist-field input:focus{border-color:var(--gold)}
+.openlist-submit{margin:6px 0 0}
+.openlist-status{margin:0;min-height:18px;font-size:12px;color:var(--muted);text-align:center}
+.openlist-status.ok{color:var(--green)}
+.openlist-status.err{color:var(--danger)}

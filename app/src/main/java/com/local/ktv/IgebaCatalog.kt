@@ -4,14 +4,18 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /** 仅查询 i歌霸目录缓存；保留页面调用契约，不打开旧 muse.db。 */
 class IgebaCatalog {
+    private val lock = ReentrantReadWriteLock()
     private var database: SQLiteDatabase? = null
-    fun open(): Boolean {
+    fun open(): Boolean = lock.write {
         if (isAvailable()) return true
         if (!AppPaths.databaseFile.isFile) return false
-        return runCatching {
+        runCatching {
             database = SQLiteDatabase.openDatabase(AppPaths.databaseFile.absolutePath, null,
                 SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
             database!!.rawQuery("SELECT value FROM meta WHERE key='provider'", null).use {
@@ -20,8 +24,8 @@ class IgebaCatalog {
             true
         }.getOrElse { close(); false }
     }
-    fun close() { database?.close(); database = null }
-    fun isAvailable(): Boolean = database?.isOpen == true
+    fun close() = lock.write { database?.close(); database = null }
+    fun isAvailable(): Boolean = lock.read { database?.isOpen == true }
     fun dbFile(): File = AppPaths.databaseFile
 
     fun songCount(): Int = count("SELECT COUNT(*) FROM source_songs")
@@ -213,7 +217,7 @@ class IgebaCatalog {
     }
     private fun count(sql: String, args: Array<String> = emptyArray()): Int =
         rows(sql, args) { it.getInt(0) }.firstOrNull() ?: 0
-    private fun <T> rows(sql: String, args: Array<String>, read: (Cursor) -> T): MutableList<T> {
+    private fun <T> rows(sql: String, args: Array<String>, read: (Cursor) -> T): MutableList<T> = lock.read {
         val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
         return db.rawQuery(sql, args).use { c -> mutableListOf<T>().apply { while (c.moveToNext()) add(read(c)) } }
     }

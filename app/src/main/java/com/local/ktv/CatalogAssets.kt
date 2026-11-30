@@ -8,9 +8,16 @@ import java.io.File
 object CatalogAssets {
     private lateinit var context: Context
     fun init(value: Context) { context = value.applicationContext }
+    internal val catalogBackupFile: File get() = File(AppPaths.databaseDir, "igeba_catalog.previous")
+
     @Synchronized fun install() {
         AppPaths.databaseDir.mkdirs()
-        installOne("igeba_catalog.db", AppPaths.databaseFile)
+        val target = AppPaths.databaseFile
+        val backup = catalogBackupFile
+        if (!target.exists() && backup.isFile) {
+            check(backup.renameTo(target)) { "无法恢复上一份曲库" }
+        }
+        installOne("igeba_catalog.db", target)
         installOne("singer_portraits.db", AppPaths.singerPortraitFile)
     }
     private fun installOne(asset: String, target: File) {
