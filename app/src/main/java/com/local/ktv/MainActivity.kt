@@ -135,11 +135,11 @@ class MainActivity : AppCompatActivity() {
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
     private val libraryDelegate = lazy { SongLibrary() }
     private val library by libraryDelegate
-    private val openListBrowser by lazy { OpenListBrowser(this, io) {
-        refreshLibrary {
+    private val openListBrowser by lazy { OpenListBrowser(this, io, { remoteUrl() }, ::qrBitmap) {
+        refreshLibraryImpl(Runnable {
             showSettingsSection(1, false)
-            toast("网盘配置已更新，选择网盘存储后点击“立即加歌”扫描歌曲")
-        }
+            toast("网盘配置已更新，若新增了网盘歌曲请点击“立即加歌”扫描")
+        }, false)
     } }
     private lateinit var stateDatabase: KtvStateDatabase
     private lateinit var playbackEngine: KtvPlaybackEngine
@@ -192,7 +192,10 @@ class MainActivity : AppCompatActivity() {
     private var databaseLoadingText: TextView? = null
     private var databaseLoadingProgress: ProgressBar? = null
     private var databaseRetryButton: TextView? = null
+    private var databaseCancelButton: TextView? = null
+    private var activeDatabaseCancelAction: (() -> Unit)? = null
     @Volatile private var databaseBootstrapRunning = false
+    private var catalogUpdate: CatalogUpdateRun? = null
     private var player: KtvVideoView? = null
 
     /** 播放器控制层(叠加在 player 之上)  */
@@ -546,8 +549,11 @@ class MainActivity : AppCompatActivity() {
                     refreshLibrary {
                         showDatabaseLoading(false, "", null)
                         showHomePage()
-                        (currentSong ?: orderQueue?.firstOrNull())?.let { restored ->
+                        val restored = currentSong ?: orderQueue?.firstOrNull()
+                        if (restored != null) {
                             if (restored.isOpenList() || !restored.remote || restored.sourceSongNumber != null || restored.hasLocalFile()) play(restored)
+                        } else if (autoNext) {
+                            playRandomLocalSong()
                         }
                         persistRuntimeState()
                         if (catalogRefreshPending) refreshCurrentCatalogPage()
@@ -560,53 +566,96 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelIgebaCatalogUpdate() {
+        val update = catalogUpdate ?: return
+        if (!update.cancel()) return
+        showDatabaseLoading(true, "正在取消曲库更新…", null)
+        IgebaApiClient.cancelCatalogRequests()
+    }
+
     private fun updateIgebaCatalog() {
+        if (!IgebaCatalogBootstrapper.CATALOG_UPDATE_SUPPORTED) {
+            toast("上游接口当前仅支持鸿蒙端更新，已禁用在线更新")
+            return
+        }
         if (databaseBootstrapRunning) { toast("曲库正在处理，请稍后重试"); return }
         databaseBootstrapRunning = true
+        val update = CatalogUpdateRun()
+        catalogUpdate = update
         busy(true, "正在检查 i歌霸曲库更新…")
+        showDatabaseLoading(true, "正在连接 i歌霸曲库检查更新…", null, ::cancelIgebaCatalogUpdate)
         io.execute {
             val result = runCatching {
-                val remote = IgebaCatalogBootstrapper.fetchRemoteVersion()
-                    ?: error("无法连接 i歌霸曲库，请检查网络")
+                val remote = IgebaCatalogBootstrapper.checkRemoteCatalog { update.cancelled }
                 val local = IgebaCatalogBootstrapper.getLocalDbVersion()
-                if (remote == local) false else {
-                    library.muse.close()
+                if (remote.version == local) false else {
+                    showDatabaseDownloadProgress(update, 0)
                     try {
-                        IgebaCatalogBootstrapper.download(::showDatabaseDownloadProgress).getOrThrow()
-                        check(library.muse.open()) { "更新后的曲库无法打开" }
+                        IgebaCatalogBootstrapper.download(
+                            onProgress = { value -> showDatabaseDownloadProgress(update, value) },
+                            prechecked = remote,
+                            isCancelled = { update.cancelled },
+                            onBeforeReplace = {
+                                update.beginInstall()
+                                showDatabaseDownloadProgress(update, 98)
+                                library.muse.close()
+                            },
+                            onAfterReplace = { check(library.muse.open()) { "更新后的曲库无法打开" } },
+                        ).getOrThrow()
                     } finally { if (!library.muse.isAvailable()) library.muse.open() }
                     true
                 }
             }
             main.post {
+                if (catalogUpdate !== update || isDestroyed || isFinishing) return@post
+                catalogUpdate = null
                 databaseBootstrapRunning = false
                 showDatabaseLoading(false, "", null)
                 busy(false, "")
+                if (update.cancelled) {
+                    if (currentTabIndex == 8 && browseMode == "settings_section") {
+                        showSettingsSection(1, true)
+                    }
+                    toast("已取消曲库更新")
+                    return@post
+                }
                 result.onSuccess { updated ->
                     synchronized(browsePageCache) { browsePageCache.clear() }
                     synchronized(browseCountCache) { browseCountCache.clear() }
                     refreshLibrary {
-                        showSettingsSection(1, false)
+                        showSettingsSection(1, true)
                         toast(if (updated) "曲库已更新，共 ${library.muse.songCount()} 首" else "曲库已是最新")
                     }
-                }.onFailure { toast(it.message ?: "曲库更新失败，已保留原曲库") }
+                }.onFailure {
+                    Log.w(TAG, "曲库更新失败", it)
+                    if (currentTabIndex == 8 && browseMode == "settings_section") {
+                        showSettingsSection(1, true)
+                    }
+                    Toast.makeText(this, it.message ?: "曲库更新失败，已保留原曲库", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
 
-    private fun showDatabaseDownloadProgress(value: Int) {
+    private fun showDatabaseDownloadProgress(update: CatalogUpdateRun, value: Int) {
         val phase = when {
-            value < 80 -> "正在同步曲库"
-            value < 90 -> "正在整理目录"
-            value < 100 -> "正在校验数据库"
-            else -> "完成"
+            value < 55 -> "正在同步歌曲列表"
+            value < 60 -> "正在同步歌手资料"
+            value < 90 -> "正在同步歌单与榜单"
+            value < 100 -> "正在校验并安装曲库"
+            else -> "更新完成"
         }
-        main.post { showDatabaseLoading(true, "$phase ${value}%", value) }
+        main.post {
+            if (catalogUpdate === update && !update.cancelled && !isDestroyed && !isFinishing) {
+                val cancel = if (update.installing) null else ::cancelIgebaCatalogUpdate
+                showDatabaseLoading(true, "$phase ${value}%", value, cancel)
+            }
+        }
     }
 
     private fun warmRemoteBrowseCache(count: Int) {
         val pageSize = IgebaCatalog.PAGE_SIZE
-        val songs = library.muse.hotSongs(0, pageSize * 2)
+        val songs = library.attachLocalPaths(library.muse.hotSongs(0, pageSize * 2))
         synchronized(browseCountCache) { browseCountCache["hot\u0001\u0001全部\u0001"] = count }
         songs.chunked(pageSize).forEachIndexed { page, pageSongs ->
             val key = BrowseCacheKey("hot", "", "全部", "", page, pageSize)
@@ -639,6 +688,7 @@ class MainActivity : AppCompatActivity() {
         }
         main.removeCallbacks(storageRefreshRunnable)
         main.removeCallbacks(downloadStatusTicker)
+        if (catalogUpdate?.cancel() == true) IgebaApiClient.cancelCatalogRequests()
         openListBrowser.close()
         super.onDestroy()
         io.shutdownNow()
@@ -3529,6 +3579,8 @@ class MainActivity : AppCompatActivity() {
                 method == "POST" && path == "/api/v1/queue" -> remoteOrder(JSONObject(body))
                 method == "POST" && path == "/api/v1/player/actions" -> remotePlayerAction(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/audio" -> remoteAudio(JSONObject(body))
+                method == "POST" && path == "/api/v1/openlist/session" -> remoteOpenListSession(JSONObject(body))
+                method == "POST" && path == "/api/v1/openlist" -> remoteSaveOpenList(JSONObject(body))
                 path.startsWith("/api/v1/queue/") && method in arrayOf("PATCH", "DELETE") -> {
                     remoteQueueMutation(method, URLDecoder.decode(path.substringAfterLast('/'), "UTF-8"))
                 }
@@ -3561,7 +3613,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun remoteSearchJson(query: Map<String, String>): JSONObject {
         val keyword = query["q"].orEmpty().trim()
-        val type = query["type"].orEmpty().lowercase(Locale.ROOT).let { if (it == "song") "song" else "singer" }
+        val type = if (query["type"].orEmpty().lowercase(Locale.ROOT) == "singer") "singer" else "song"
         val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
         val offset = (page - 1) * pageSize
@@ -3584,7 +3636,7 @@ class MainActivity : AppCompatActivity() {
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 10).coerceIn(1, 30)
         val offset = (page - 1) * pageSize
         val songs = if (library.muse.isAvailable()) {
-            library.muse.hotSongs(offset, pageSize + 1, library.localCatalogNumbers())
+            library.attachLocalPaths(library.muse.hotSongs(offset, pageSize + 1, library.localCatalogNumbers()))
         } else {
             library.allSongs().asSequence().filter(::isVisibleSong)
                 .sortedByDescending { it.playCount }.sortedByDescending { it.hasLocalFile() }
@@ -3679,6 +3731,51 @@ class MainActivity : AppCompatActivity() {
             remoteStateVersion++
         }
         return remoteOk(JSONObject().put("message", "音频设置已更新"))
+    }
+
+    private fun remoteOpenListSession(json: JSONObject): LocalRemoteServer.ApiResponse {
+        if (!openListBrowser.mobileSession.allows(json.optString("pairing"))) return remoteOpenListPairingError()
+        val current = openListBrowser.config()
+        return remoteOk(JSONObject()
+            .put("server", current.server)
+            .put("root", current.root)
+            .put("hasToken", current.token.isNotBlank())
+            .put("hasPassword", current.password.isNotBlank()))
+    }
+
+    private fun remoteOpenListPairingError(): LocalRemoteServer.ApiResponse =
+        remoteError(403, "OPENLIST_PAIRING_REQUIRED", "请在电视上重新打开网盘配置二维码并扫码")
+
+    private fun remoteSaveOpenList(json: JSONObject): LocalRemoteServer.ApiResponse {
+        val pairing = json.optString("pairing")
+        val session = openListBrowser.mobileSession
+        if (!session.startSave(pairing)) return remoteOpenListPairingError()
+        try {
+            val candidate = openListBrowser.config().withMobileSettings(
+                server = OpenListPaths.server(json.optString("server")),
+                root = OpenListPaths.normalize(json.optString("root", "/")),
+                token = if (json.isNull("token")) null else json.optString("token").trim(),
+                password = if (json.isNull("password")) null else json.optString("password"),
+            )
+            try {
+                OpenListClient(candidate).list(candidate.root, 1)
+            } catch (e: Exception) {
+                return remoteError(400, "OPENLIST_CONNECT_FAILED", "连接失败，请检查地址、令牌、目录密码和服务状态")
+            }
+            if (!session.finishSave(pairing) { openListBrowser.saveConfig(candidate) }) {
+                return remoteOpenListPairingError()
+            }
+        } finally {
+            session.releaseSave(pairing)
+        }
+        main.post {
+            openListBrowser.close()
+            refreshLibraryImpl(Runnable {
+                if (browseMode == "settings_section" && browseParam == "1") showSettingsSection(1, false)
+                if (library.openListScanError == null) toast("已通过手机端保存网盘配置并完成扫描")
+            }, true)
+        }
+        return remoteOk(JSONObject().put("message", "网盘配置已保存并连接"))
     }
 
     private fun remoteOk(data: JSONObject, statusCode: Int = 200): LocalRemoteServer.ApiResponse {
@@ -4556,12 +4653,14 @@ class MainActivity : AppCompatActivity() {
         showDownloads()
     }
 
-    private fun play(song: Song?) {
+    private fun play(song: Song?, fromRandom: Boolean = false) {
         if (player == null) player = videoBackground
         if (song == null) return
         try {
             // 取消仍在后台扫描的“已点播完后随机本地歌曲”请求，避免抢占新点歌曲。
             randomLocalRequestSerial++
+            randomPlaybackActive = fromRandom
+            if (!fromRandom) randomFailureStreak = 0
             playbackGeneration++
             songRetryCount = 0 // 重置重试计数
             playWhenPrepared = true
@@ -4622,7 +4721,12 @@ class MainActivity : AppCompatActivity() {
                 }.onFailure {
                     playbackPreparing = false
                     toast("网盘歌曲加载失败，已跳过；请检查连接、令牌和目录权限")
-                    playNext()
+                    if (randomPlaybackActive && orderQueue!!.isEmpty()) {
+                        randomFailureStreak++
+                        playNext(allowRandom = randomFailureStreak < 3)
+                    } else {
+                        playNext()
+                    }
                 }
             }
         }
@@ -4721,6 +4825,7 @@ class MainActivity : AppCompatActivity() {
             if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnPreparedListener
             Log.i(TAG, "onPrepared song=${song?.let(::stableId)} generation=$generation play=$playWhenPrepared")
             playbackPreparing = false
+            randomFailureStreak = 0
             currentMediaPlayer = mp
             applyPlaybackMode()
             if (startPositionMs > 0) player!!.seekTo(startPositionMs)
@@ -4756,7 +4861,14 @@ class MainActivity : AppCompatActivity() {
             } else {
                 songRetryCount = 0
                 if (DecoderRecoveryState.isDecoderFailure(extra)) toast("当前歌曲解码失败，正在播放下一首")
-                main.post(Runnable { this.playNext() })
+                main.post(Runnable {
+                    if (randomPlaybackActive && orderQueue!!.isEmpty()) {
+                        randomFailureStreak++
+                        this.playNext(allowRandom = randomFailureStreak < 3)
+                    } else {
+                        this.playNext()
+                    }
+                })
             }
             true
         })
@@ -4976,7 +5088,7 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun playNext(fromCompletion: Boolean = false) {
+    private fun playNext(fromCompletion: Boolean = false, allowRandom: Boolean = true) {
         // 单曲循环只影响自然播完；用户主动切歌始终进入下一首。
         if (fromCompletion && loopOne && player != null && currentSong != null) {
             playWhenPrepared = true
@@ -4988,10 +5100,11 @@ class MainActivity : AppCompatActivity() {
         }
         // 队列为空
         if (orderQueue!!.isEmpty()) {
-            if (fromCompletion && autoNext) {
+            if (autoNext && allowRandom) {
                 playRandomLocalSong()
                 return
             }
+            randomPlaybackActive = false
             playbackPreparing = false
             playWhenPrepared = false
             releaseVocalPlayer()
@@ -5012,9 +5125,10 @@ class MainActivity : AppCompatActivity() {
         // 播放下一首
         if ((!fromCompletion || autoNext) && !orderQueue.isEmpty()) {
             play(orderQueue.get(0))
-        } else if (fromCompletion && autoNext && orderQueue.isEmpty()) {
+        } else if (autoNext && allowRandom && orderQueue.isEmpty()) {
             playRandomLocalSong()
         } else {
+            randomPlaybackActive = false
             playbackPreparing = false
             playWhenPrepared = false
             releaseVocalPlayer()
@@ -5026,25 +5140,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 已点队列自然播放完毕后，从本机所有有效歌曲中随机续播。
+     * 已点队列为空或自然播放完毕后，从本机及当前已连接的网盘有效歌曲中随机续播。
      * 随机歌曲不写入已点列表；用户此时点歌会立即取消本次随机请求并优先播放已点歌曲。
      */
     private fun playRandomLocalSong() {
         val previousSongId = currentSong?.let(::stableId) ?: lastRandomLocalSongId
         val requestSerial = ++randomLocalRequestSerial
+        randomPlaybackActive = true
         playbackPreparing = true
         playWhenPrepared = true
         releaseVocalPlayer()
         currentSong = null
         clearLyrics()
         updateBottomBar(null, false)
-        status?.text = "已点播放完成，正在随机本地歌曲..."
+        status?.text = "暂无已点歌曲，正在随机播放..."
         persistRuntimeState()
 
         io.execute {
             val localSongs = localSongInventory()
             library.scanLocal().filter { it.hasLocalFile() }.forEach { song ->
                 localSongs.putIfAbsent(stableId(song), song)
+            }
+            val openListConfig = openListBrowser.config()
+            if (openListConfig.server.isNotBlank()) {
+                library.allSongs().filter {
+                    it.isOpenList() && it.openListServer == openListConfig.server &&
+                        it.openListPath?.let { path -> OpenListPaths.within(path, openListConfig.root) } == true
+                }.forEach { song ->
+                    localSongs.putIfAbsent(stableId(song), song)
+                }
             }
             val allLocalSongs = localSongs.values.toList()
             val alternatives = allLocalSongs.filter { stableId(it) != previousSongId }
@@ -5056,12 +5180,13 @@ class MainActivity : AppCompatActivity() {
                 if (selected != null) {
                     lastRandomLocalSongId = stableId(selected)
                     status?.text = "随机播放：${selected.title}"
-                    play(selected)
+                    play(selected, fromRandom = true)
                 } else {
+                    randomPlaybackActive = false
                     playbackPreparing = false
                     playWhenPrepared = false
                     updateBottomBar(null, false)
-                    status?.text = "播放完成，本地暂无可播放歌曲"
+                    status?.text = "播放完成，暂无可随机播放歌曲"
                     persistRuntimeState()
                 }
             }
@@ -5829,6 +5954,8 @@ class MainActivity : AppCompatActivity() {
             }
             main.post {
                 result.onSuccess { locals ->
+                    synchronized(browsePageCache) { browsePageCache.clear() }
+                    synchronized(browseCountCache) { browseCountCache.clear() }
                     busy(false, "曲库已更新：本地 $locals 首，总计 ${library.allSongs().size} 首")
                     after?.run()
                     SongStorage.usbScanError?.let(::toast)
@@ -6214,6 +6341,8 @@ class MainActivity : AppCompatActivity() {
     private var fullScreenPreviousVolume = 70
     private var randomLocalRequestSerial = 0L
     private var lastRandomLocalSongId: String? = null
+    private var randomPlaybackActive = false
+    private var randomFailureStreak = 0
     private var fullScreenChromeVisible = false
     private val hideFullScreenVolumeIndicatorRunnable = Runnable {
         fullScreenVolumeIndicator?.animate()?.alpha(0f)?.setDuration(220L)?.withEndAction {
@@ -7108,7 +7237,7 @@ class MainActivity : AppCompatActivity() {
                 confirm.isEnabled = quickRecommendations.isNotEmpty()
                 confirm.alpha = if (quickRecommendations.isEmpty()) 0.55f else 1f
             }
-            val hotSongs = library.muse.hotSongs(0, 30)
+            val hotSongs = library.attachLocalPaths(library.muse.hotSongs(0, 30))
             val recommendations = (historySnapshot.asSequence() + queueSnapshot.asSequence() +
                 hotSongs.asSequence() + immediateRecommendations.asSequence())
                 .distinctBy(::stableId)
@@ -7739,7 +7868,7 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             val searchResult = if (requestedQuery.isEmpty()) null
                 else library.search(requestedQuery, requestedPage * 6, 6)
-            val songs = searchResult?.songs ?: library.muse.hotSongs(requestedPage * 6, 6)
+            val songs = searchResult?.songs ?: library.attachLocalPaths(library.muse.hotSongs(requestedPage * 6, 6))
             val singers = if (requestedQuery.isEmpty()) {
                 library.muse.singers("", "", requestedPage * 4, 4)
             } else {
@@ -8073,7 +8202,7 @@ class MainActivity : AppCompatActivity() {
         io.execute(Runnable {
             val result: MutableList<Song> = ArrayList<Song>()
             for (songId in store.favoriteIds) {
-                val song = library.muse.songById(songId)
+                val song = library.muse.songById(songId)?.let { library.attachLocalPaths(listOf(it)).first() }
                     ?: library.allSongs().firstOrNull { stableId(it) == songId }
                 if (song != null) result.add(song)
             }
@@ -8151,7 +8280,12 @@ class MainActivity : AppCompatActivity() {
                 },
             )
             1 -> listOf(
-                SettingsEntry(R.drawable.ott_ic_data_upgrade, "曲库", "数据库 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首", "更新") {
+                SettingsEntry(
+                    R.drawable.ott_ic_data_upgrade,
+                    "曲库",
+                    "数据库 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首",
+                    "更新",
+                ) {
                     updateIgebaCatalog()
                 },
                 SettingsEntry(R.drawable.ott_ic_data_setting,
@@ -8501,11 +8635,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    private fun showDatabaseLoading(show: Boolean, message: String, progressValue: Int?) {
+    private fun showDatabaseLoading(
+        show: Boolean,
+        message: String,
+        progressValue: Int?,
+        onCancel: (() -> Unit)? = null,
+    ) {
         if (!show) {
+            activeDatabaseCancelAction = null
             databaseLoadingOverlay?.visibility = View.GONE
             return
         }
+        activeDatabaseCancelAction = onCancel
         if (databaseLoadingOverlay == null) {
             val root = findViewById<FrameLayout>(R.id.layout_root)
             val overlay = FrameLayout(this).apply {
@@ -8537,6 +8678,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 addView(databaseLoadingProgress, LinearLayout.LayoutParams(dp(620), dp(10)))
                 databaseRetryButton = TextView(this@MainActivity).apply {
+                    id = View.generateViewId()
+                    nextFocusUpId = id
+                    nextFocusDownId = id
+                    nextFocusLeftId = id
+                    nextFocusRightId = id
                     text = "重试"
                     textSize = 19f
                     gravity = Gravity.CENTER
@@ -8548,16 +8694,38 @@ class MainActivity : AppCompatActivity() {
                         cornerRadius = dp(12).toFloat()
                         setColor(Color.rgb(255, 204, 92))
                     }
+                    TvFocusStyler.installAction(this)
                 }
                 addView(databaseRetryButton, LinearLayout.LayoutParams(dp(180), dp(54)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                     topMargin = dp(24)
+                })
+                databaseCancelButton = TextView(this@MainActivity).apply {
+                    id = View.generateViewId()
+                    nextFocusUpId = id
+                    nextFocusDownId = id
+                    nextFocusLeftId = id
+                    nextFocusRightId = id
+                    text = "取消更新"
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    isClickable = true
+                    isFocusable = true
+                    visibility = View.GONE
+                    setBackgroundResource(R.drawable.bg_btn_glass)
+                    TvFocusStyler.installAction(this)
+                }
+                addView(databaseCancelButton, LinearLayout.LayoutParams(dp(180), dp(48)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    topMargin = dp(20)
                 })
             }
             overlay.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
             databaseLoadingOverlay = overlay
         }
+        val wasHidden = databaseLoadingOverlay?.visibility != View.VISIBLE
         databaseLoadingOverlay?.visibility = View.VISIBLE
         databaseLoadingText?.text = message
         databaseLoadingProgress?.apply {
@@ -8569,11 +8737,49 @@ class MainActivity : AppCompatActivity() {
             isEnabled = true
             setOnClickListener(null)
         }
-        databaseLoadingOverlay?.bringToFront()
+        databaseCancelButton?.apply {
+            if (onCancel != null) {
+                visibility = View.VISIBLE
+                isEnabled = true
+                setOnClickListener { onCancel() }
+            } else {
+                visibility = View.GONE
+                setOnClickListener(null)
+            }
+        }
+        databaseLoadingOverlay?.let { overlay ->
+            overlay.isFocusable = onCancel == null
+            overlay.descendantFocusability = if (onCancel != null) {
+                ViewGroup.FOCUS_AFTER_DESCENDANTS
+            } else {
+                ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            }
+            overlay.bringToFront()
+            if (wasHidden) {
+                overlay.alpha = 0f
+                overlay.animate().alpha(1f).setDuration(180L).start()
+                if (onCancel != null) {
+                    databaseCancelButton?.requestFocus()
+                    overlay.post {
+                        if (overlay.visibility == View.VISIBLE && databaseCancelButton?.visibility == View.VISIBLE) {
+                            databaseCancelButton?.requestFocus()
+                        }
+                    }
+                } else {
+                    overlay.requestFocus()
+                }
+            } else if (onCancel != null && databaseCancelButton?.isFocused != true) {
+                databaseCancelButton?.requestFocus()
+            }
+        }
     }
 
     private fun showDatabaseLoadingFailure(message: String) {
         showDatabaseLoading(true, "$message\n请检查网络或空间后重试", null)
+        databaseLoadingOverlay?.apply {
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
         databaseRetryButton?.apply {
             visibility = View.VISIBLE
             setOnClickListener {
@@ -9213,8 +9419,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (total < 0) total = 0
+            val attachedSongs = songs?.let(library::attachLocalPaths).orEmpty()
             synchronized(browseCountCache) { browseCountCache[countKey] = total }
-            return BrowsePageResult(songs.orEmpty(), total)
+            return BrowsePageResult(attachedSongs, total)
     }
 
     private fun applyBrowsePage(key: BrowseCacheKey, result: BrowsePageResult, requestVersion: Int) {
@@ -9878,6 +10085,37 @@ class MainActivity : AppCompatActivity() {
                     "view=${target?.javaClass?.simpleName} id=${target?.id} " +
                     "attached=${target?.isAttachedToWindow} focused=${target?.isFocused} " +
                     "touch=${window.decorView.isInTouchMode}")
+            }
+        }
+        if (databaseLoadingOverlay?.visibility == View.VISIBLE) {
+            if (code == KeyEvent.KEYCODE_BACK) {
+                activeDatabaseCancelAction?.invoke()
+                return true
+            }
+            val targetButton = when {
+                databaseCancelButton?.visibility == View.VISIBLE -> databaseCancelButton
+                databaseRetryButton?.visibility == View.VISIBLE -> databaseRetryButton
+                else -> null
+            }
+            if (targetButton != null) {
+                if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN ||
+                    code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                    code == KeyEvent.KEYCODE_TAB
+                ) {
+                    targetButton.requestFocus()
+                    return true
+                }
+                if ((code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
+                        code == KeyEvent.KEYCODE_NUMPAD_ENTER) && !targetButton.isFocused
+                ) {
+                    targetButton.requestFocus()
+                    targetButton.performClick()
+                    return true
+                }
+            } else if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN &&
+                code != KeyEvent.KEYCODE_VOLUME_MUTE
+            ) {
+                return true
             }
         }
         if (isFullScreen) {

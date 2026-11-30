@@ -1,7 +1,7 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
-  page: 1, query: "", searchMode: "singer", busy: false,
+  page: 1, query: "", searchMode: "song", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, heartbeatFailures: 0
 };
@@ -199,7 +199,7 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.searchMode) {
     uiState.searchMode = button.dataset.searchMode;
     $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item === button));
-    $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌曲名或拼音";
+    $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌名、歌手或拼音";
     $("#query").value = "";
     $("#results").innerHTML = "";
     $("#searchResultBlock").classList.add("hidden");
