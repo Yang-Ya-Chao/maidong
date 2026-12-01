@@ -6,7 +6,7 @@
 
 <p align="center">面向 Android TV 横屏点歌设备的本地 KTV 应用</p>
 
-<p align="center">遥控器操作 · 歌曲检索 · 点播队列 · 下载管理 · 稳定播放</p>
+<p align="center">遥控器操作 · 歌曲检索 · 点播队列 · 下载管理 · 网盘播放</p>
 
 ## ⚠️ 严正声明 (Important Notice)
 
