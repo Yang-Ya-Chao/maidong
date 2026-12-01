@@ -18,6 +18,7 @@ object IgebaCatalogBootstrapper {
     internal data class RemoteCatalogInfo(
         val version: String,
         val languageCounts: Map<String, Int>,
+        val rankPackages: List<JSONObject>,
     )
 
     internal fun checkRemoteCatalog(isCancelled: () -> Boolean = { false }): RemoteCatalogInfo {
@@ -34,14 +35,12 @@ object IgebaCatalogBootstrapper {
             fingerprints[language] = JSONArray().put(language).put(head).put(page.total)
         }
         check(counts.values.any { it > 0 }) { "远端曲库列表为空" }
-        val ranks = readPage(IgebaApiClient.packages(4, 1, 5, isCancelled), 1)
-        check(ranks.rows.length() == minOf(ranks.total, 5)) { "榜单目录响应不完整" }
-        val rankStamp = JSONArray().put(ranks.total)
-        repeat(ranks.rows.length()) { index ->
-            val rank = ranks.rows.getJSONObject(index)
+        val ranks = readRankPackages(IgebaApiClient.packages(4, 1, SIZE, isCancelled))
+        val rankStamp = JSONArray()
+        for (rank in ranks) {
             rankStamp.put(JSONArray().put(rowId(rank, "RankId")).put(rank.optString("RankTitle")))
         }
-        return RemoteCatalogInfo(JSONArray(fingerprints.values).put(rankStamp).toString(), counts)
+        return RemoteCatalogInfo(JSONArray(fingerprints.values).put(rankStamp).toString(), counts, ranks)
     }
 
     fun checkRemoteVersion(): String = checkRemoteCatalog().version
@@ -134,24 +133,29 @@ object IgebaCatalogBootstrapper {
                     }
                     report(60)
                     val packages = mutableListOf<Pair<Int, JSONObject>>()
-                    for (type in listOf(3, 4)) {
-                        val key = if (type == 3) "PlayId" else "RankId"
-                        pageAll({ page -> IgebaApiClient.packages(type, page, SIZE, isCancelled) }, isCancelled, key) { row, _, _, _ ->
-                            packages += type to row
-                        }
+                    pageAll({ page -> IgebaApiClient.packages(3, page, SIZE, isCancelled) }, isCancelled, "PlayId") { row, _, _, _ ->
+                        packages += 3 to row
                     }
+                    info.rankPackages.forEach { packages += 4 to it }
                     packages.forEachIndexed { index, (type, row) ->
                         val number = row.getString(if (type == 3) "PlayId" else "RankId")
                         var count = 0
                         val filter = JSONObject().put("Package", JSONObject().put("Type", type).put("Id", number))
-                        val previousIds: (() -> Set<String>)? = if (type == 3) {
-                            { previousPlaylistSongs(target, number) }
+                        val acceptShortCount: ((Set<String>, Int, Int) -> Boolean)? = if (type == 3) {
+                            { ids, total, pages ->
+                                pages == 1 && confirmShortPublicPlaylist(
+                                    ids,
+                                    total,
+                                    previousPlaylistSongs(target, number),
+                                    isCancelled,
+                                ) { page, size -> IgebaApiClient.songs(page, size, filter, isCancelled) }
+                            }
                         } else null
                         pageAll(
                             request = { page -> IgebaApiClient.songs(page, SIZE, filter, isCancelled) },
                             isCancelled = isCancelled,
                             key = "SongNumber",
-                            previousSinglePageIds = previousIds,
+                            acceptShortCount = acceptShortCount,
                         ) { song, order, _, _ ->
                             putSong(db, song, 1_000_000 + index * SIZE + order)
                             insert(db, "source_playlist_songs", ContentValues().apply {
@@ -226,6 +230,41 @@ object IgebaCatalogBootstrapper {
             }
         }
 
+    internal fun confirmShortPublicPlaylist(
+        ids: Set<String>,
+        total: Int,
+        previous: Set<String>,
+        isCancelled: () -> Boolean,
+        request: (page: Int, size: Int) -> JSONObject,
+    ): Boolean {
+        if (previous == ids) return true
+        if (previous.size != total || !previous.containsAll(ids)) return false
+
+        // 复核至少读取两页，并避免让上游多报的一首单独占据空的末页。
+        val size = (minOf(total - 2, 100) downTo 2).firstOrNull { (total - 1) % it != 0 } ?: return false
+        val confirmed = pageAll(
+            request = { page -> request(page, size) },
+            isCancelled = isCancelled,
+            key = "SongNumber",
+            expectedCount = total,
+            acceptShortCount = { found, _, pages -> pages > 1 && found == ids },
+        ) { _, _, _, _ -> }
+        return confirmed == ids
+    }
+
+    // GET_PACGS 的榜单目录忽略分页参数，一次返回完整 List 与 Count。
+    internal fun readRankPackages(response: JSONObject): List<JSONObject> {
+        val rows = response.optJSONArray("List")
+        val count = response.optInt("Count", -1)
+        check(rows != null && count == rows.length()) { "上游榜单目录缺少列表或数量不符" }
+        val seen = hashSetOf<String>()
+        return List(count) { index ->
+            val row = rows.getJSONObject(index)
+            check(seen.add(rowId(row, "RankId"))) { "上游榜单目录存在重复编号" }
+            row
+        }
+    }
+
     private data class CatalogPage(val rows: JSONArray, val pages: Int, val total: Int)
 
     private fun readPage(response: JSONObject, page: Int): CatalogPage {
@@ -252,9 +291,9 @@ object IgebaCatalogBootstrapper {
         isCancelled: () -> Boolean,
         key: String,
         expectedCount: Int? = null,
-        previousSinglePageIds: (() -> Set<String>)? = null,
+        acceptShortCount: ((Set<String>, Int, Int) -> Boolean)? = null,
         consume: (JSONObject, Int, Int, Int) -> Unit,
-    ) {
+    ): Set<String> {
         checkNotCancelled(isCancelled)
         val first = readPage(request(1), 1)
         check(expectedCount == null || expectedCount == first.total) { "曲库检查后已变化，请重新更新" }
@@ -273,12 +312,12 @@ object IgebaCatalogBootstrapper {
             }
             if (page < first.pages) Thread.sleep(30)
         }
-        // Some public playlists overstate the count by one. Require the complete previous membership.
-        val unchangedPlaylist = first.pages == 1 && first.total - seen.size == 1 &&
-            previousSinglePageIds?.invoke() == seen
-        check(seen.size == first.total || unchangedPlaylist) {
+        val confirmedShortCount = first.total - seen.size == 1 &&
+            acceptShortCount?.invoke(seen, first.total, first.pages) == true
+        check(seen.size == first.total || confirmedShortCount) {
             "曲库分页条目数不完整：实际 ${seen.size}，应有 ${first.total}"
         }
+        return seen
     }
 
     private fun checkNotCancelled(isCancelled: () -> Boolean) {

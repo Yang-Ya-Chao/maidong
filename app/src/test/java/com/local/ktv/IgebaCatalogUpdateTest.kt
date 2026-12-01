@@ -111,8 +111,8 @@ class IgebaCatalogUpdateTest {
                     val responseJson = when (cmd) {
                         "GET_TAGS" -> JSONObject().put("Tags", JSONArray(listOf("国语", "粤语")))
                         "GET_PACGS" -> JSONObject()
-                            .put("List", JSONArray().put(JSONObject().put("RankId", "1").put("RankTitle", "新歌榜（2026-11-30）")))
-                            .put("Page", JSONObject().put("RecordCount", 1).put("PageCount", 1))
+                            .put("List", JSONArray((1..7).map { rankRow(it.toString()) }))
+                            .put("Count", 7)
                         "GET_SONGS" -> {
                             val filter = params.optJSONObject("Filter") ?: JSONObject()
                             if (filter.length() == 0) {
@@ -148,6 +148,7 @@ class IgebaCatalogUpdateTest {
             IgebaApiClient.cloudUrlOverride = "http://127.0.0.1:${server.localPort}/cloud.php"
             val info = IgebaCatalogBootstrapper.checkRemoteCatalog()
             assertEquals(mapOf("国语" to 64060, "粤语" to 10354), info.languageCounts)
+            assertEquals((1..7).map { it.toString() }, info.rankPackages.map { it.getString("RankId") })
             cantoneseCount.incrementAndGet()
             val updated = IgebaCatalogBootstrapper.checkRemoteCatalog()
             assertNotEquals(info.version, updated.version)
@@ -180,6 +181,23 @@ class IgebaCatalogUpdateTest {
         assertEquals(1, calls.get())
     }
 
+    @Test fun rankPackageListRejectsIncompleteOrDuplicateRows() {
+        val rows = JSONArray(listOf(rankRow("1"), rankRow("2")))
+        assertThrows(IllegalStateException::class.java) {
+            IgebaCatalogBootstrapper.readRankPackages(JSONObject().put("List", rows))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            IgebaCatalogBootstrapper.readRankPackages(JSONObject().put("List", rows).put("Count", 3))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            val duplicates = JSONArray(listOf(rankRow("1"), rankRow("1")))
+            IgebaCatalogBootstrapper.readRankPackages(JSONObject().put("List", duplicates).put("Count", 2))
+        }
+    }
+
+    private fun rankRow(id: String): JSONObject =
+        JSONObject().put("RankId", id).put("RankTitle", "榜单 $id")
+
     @Test fun pageAllRejectsMissingPagingAndMissingLists() {
         val fullPage = page(1, 1, "1")
         for (key in listOf("Page", "List")) {
@@ -201,12 +219,38 @@ class IgebaCatalogUpdateTest {
         assertEquals(emptyList<String>(), collectSongs(listOf(page(0, 0)), expected = 0))
     }
 
-    @Test fun singlePagePlaylistCountMismatchRequiresUnchangedMembership() {
+    @Test fun singlePagePlaylistCountMismatchRequiresPreviousMembershipOrConfirmedSubset() {
         val short = listOf(page(1, 3, "1", "2"))
-        assertEquals(listOf("1", "2"), collectSongs(short, previousIds = { setOf("1", "2") }))
-        assertThrows(IllegalStateException::class.java) { collectSongs(short, previousIds = { setOf("1", "3") }) }
+        val same = confirmShortPlaylist(setOf("1", "2"))
+        assertEquals(listOf("1", "2"), collectSongs(short, acceptShortCount = same))
         assertThrows(IllegalStateException::class.java) {
-            collectSongs(listOf(page(2, 3, "1"), page(2, 3, "2")), previousIds = { setOf("1", "2") })
+            collectSongs(short, acceptShortCount = confirmShortPlaylist(setOf("1", "3")))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            collectSongs(listOf(page(2, 3, "1"), page(2, 3, "2")), acceptShortCount = same)
+        }
+
+        val previous = setOf("1", "2", "3", "4", "5")
+        val incomplete = listOf(page(1, 5, "1", "2", "3", "4"))
+        val alternatePages = listOf(page(2, 5, "1", "2", "3"), page(2, 5, "4"))
+        assertEquals(listOf("1", "2", "3", "4"), collectSongs(incomplete, acceptShortCount = confirmShortPlaylist(previous, alternatePages)))
+        assertThrows(IllegalStateException::class.java) {
+            val changed = listOf(page(2, 5, "1", "2", "3"), page(2, 5, "5"))
+            collectSongs(incomplete, acceptShortCount = confirmShortPlaylist(previous, changed))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            val complete = listOf(page(2, 5, "1", "2", "3"), page(2, 5, "4", "5"))
+            collectSongs(incomplete, acceptShortCount = confirmShortPlaylist(previous, complete))
+        }
+    }
+
+    private fun confirmShortPlaylist(
+        previous: Set<String>,
+        alternate: List<JSONObject> = emptyList(),
+    ): (Set<String>, Int, Int) -> Boolean = { ids, total, pages ->
+        pages == 1 && IgebaCatalogBootstrapper.confirmShortPublicPlaylist(ids, total, previous, { false }) { page, size ->
+            assertEquals(3, size)
+            alternate[page - 1]
         }
     }
 
@@ -230,10 +274,10 @@ class IgebaCatalogUpdateTest {
     private fun collectSongs(
         pages: List<JSONObject>,
         expected: Int? = null,
-        previousIds: (() -> Set<String>)? = null,
+        acceptShortCount: ((Set<String>, Int, Int) -> Boolean)? = null,
     ): List<String> {
         val ids = mutableListOf<String>()
-        IgebaCatalogBootstrapper.pageAll({ pages[it - 1] }, { false }, "SongNumber", expected, previousIds) { row, index, _, _ ->
+        IgebaCatalogBootstrapper.pageAll({ pages[it - 1] }, { false }, "SongNumber", expected, acceptShortCount) { row, index, _, _ ->
             assertEquals(ids.size, index)
             ids += row.getString("SongNumber")
         }
