@@ -29,8 +29,8 @@ android {
             }
         }
         targetSdk 25
-        versionCode 20
-        versionName "2.1.17"
+        versionCode 21
+        versionName "2.1.18"
 
     }
 

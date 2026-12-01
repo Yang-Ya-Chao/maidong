@@ -30,9 +30,9 @@ object IgebaCatalogBootstrapper {
             val filter = JSONObject().put("LanguageName", language)
             val page = readPage(IgebaApiClient.songs(1, 1, filter, isCancelled), 1)
             check(page.rows.length() == minOf(page.total, 1)) { "语种目录响应不完整：$language" }
-            val head = if (page.total == 0) "" else rowId(page.rows.getJSONObject(0), "SongNumber")
+            val head = if (page.total == 0) "" else songNumber(page.rows.getJSONObject(0))
             counts[language] = page.total
-            fingerprints[language] = JSONArray().put(language).put(head).put(page.total)
+            fingerprints[language] = JSONArray().put(language).put(head ?: JSONObject.NULL).put(page.total)
         }
         check(counts.values.any { it > 0 }) { "远端曲库列表为空" }
         val ranks = readRankPackages(IgebaApiClient.packages(4, 1, SIZE, isCancelled))
@@ -280,6 +280,9 @@ object IgebaCatalogBootstrapper {
         return CatalogPage(rows, pages.coerceAtLeast(1), total)
     }
 
+    private fun songNumber(row: JSONObject): String? =
+        row.optString("SongNumber").takeIf { !row.isNull("SongNumber") && it.isNotBlank() }
+
     private fun rowId(row: JSONObject, key: String): String {
         val id = row.optString(key)
         check(!row.isNull(key) && id.isNotBlank()) { "曲库条目缺少编号：$key" }
@@ -298,6 +301,7 @@ object IgebaCatalogBootstrapper {
         val first = readPage(request(1), 1)
         check(expectedCount == null || expectedCount == first.total) { "曲库检查后已变化，请重新更新" }
         val seen = hashSetOf<String>()
+        var received = 0
         for (page in 1..first.pages) {
             checkNotCancelled(isCancelled)
             val result = if (page == 1) first else readPage(request(page), page)
@@ -306,16 +310,20 @@ object IgebaCatalogBootstrapper {
             repeat(result.rows.length()) { index ->
                 checkNotCancelled(isCancelled)
                 val row = result.rows.getJSONObject(index)
-                check(seen.add(rowId(row, key))) { "曲库第 $page 页存在重复条目" }
-                check(seen.size <= first.total) { "曲库分页条目数超出声明数量" }
+                received++
+                check(received <= first.total) { "曲库分页条目数超出声明数量" }
+                // 缺少编号的歌曲无法入库，但仍占用上游分页中的一个位置。
+                val id = if (key == "SongNumber") songNumber(row) ?: return@repeat else rowId(row, key)
+                check(seen.add(id)) { "曲库第 $page 页存在重复条目" }
                 consume(row, seen.size - 1, page, first.pages)
             }
             if (page < first.pages) Thread.sleep(30)
         }
-        val confirmedShortCount = first.total - seen.size == 1 &&
+        check(first.total == 0 || seen.isNotEmpty()) { "上游曲库列表没有有效编号" }
+        val confirmedShortCount = received == seen.size && first.total - received == 1 &&
             acceptShortCount?.invoke(seen, first.total, first.pages) == true
-        check(seen.size == first.total || confirmedShortCount) {
-            "曲库分页条目数不完整：实际 ${seen.size}，应有 ${first.total}"
+        check(received == first.total || confirmedShortCount) {
+            "曲库分页条目数不完整：实际 $received，应有 ${first.total}"
         }
         return seen
     }

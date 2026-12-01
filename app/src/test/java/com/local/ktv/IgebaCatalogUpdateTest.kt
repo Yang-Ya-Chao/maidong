@@ -123,7 +123,7 @@ class IgebaCatalogUpdateTest {
                                         .put("List", JSONArray().put(JSONObject().put("SongNumber", "20051924")))
                                         .put("Page", JSONObject().put("RecordCount", 64060).put("PageCount", 65))
                                     "粤语" -> JSONObject()
-                                        .put("List", JSONArray().put(JSONObject().put("SongNumber", "20051889")))
+                                        .put("List", JSONArray().put(JSONObject().put("SongName", "缺编号的首条歌曲")))
                                         .put("Page", JSONObject().put("RecordCount", cantoneseCount.get()).put("PageCount", 11))
                                     else -> JSONObject().put("List", JSONArray())
                                         .put("Page", JSONObject().put("RecordCount", 0).put("PageCount", 1))
@@ -148,6 +148,11 @@ class IgebaCatalogUpdateTest {
             IgebaApiClient.cloudUrlOverride = "http://127.0.0.1:${server.localPort}/cloud.php"
             val info = IgebaCatalogBootstrapper.checkRemoteCatalog()
             assertEquals(mapOf("国语" to 64060, "粤语" to 10354), info.languageCounts)
+            val fingerprints = JSONArray(info.version)
+            val cantonese = (0 until fingerprints.length())
+                .map { fingerprints.getJSONArray(it) }
+                .first { it.optString(0) == "粤语" }
+            assertTrue(cantonese.isNull(1))
             assertEquals((1..7).map { it.toString() }, info.rankPackages.map { it.getString("RankId") })
             cantoneseCount.incrementAndGet()
             val updated = IgebaCatalogBootstrapper.checkRemoteCatalog()
@@ -217,6 +222,26 @@ class IgebaCatalogUpdateTest {
         assertThrows(IllegalStateException::class.java) { collectSongs(listOf(page(1, 2, "1", "2")), expected = 3) }
         assertEquals(listOf("1", "2", "3"), collectSongs(listOf(first, page(2, 3, "3")), expected = 3))
         assertEquals(emptyList<String>(), collectSongs(listOf(page(0, 0)), expected = 0))
+    }
+
+    @Test fun pageAllSkipsUnnumberedSongsAndChecksTotalIncludingThoseRows() {
+        val first = page(2, 5, "1", "")
+        first.getJSONArray("List").put(JSONObject()).put(JSONObject().put("SongNumber", JSONObject.NULL))
+        assertEquals(listOf("1", "2"), collectSongs(listOf(first, page(2, 5, "2"))))
+        assertThrows(IllegalStateException::class.java) {
+            collectSongs(listOf(first, page(2, 5, "1")))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            collectSongs(listOf(first, page(2, 5, "2", "3")))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            collectSongs(listOf(page(1, 2, "1", "").also {
+                it.getJSONObject("Page").put("RecordCount", 3)
+            }))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            collectSongs(listOf(page(1, 1, "")))
+        }
     }
 
     @Test fun singlePagePlaylistCountMismatchRequiresPreviousMembershipOrConfirmedSubset() {
