@@ -1,4 +1,4 @@
-package com.local.ktv
+﻿package com.local.ktv
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,7 +15,7 @@ internal class OpenListCatalog(private val cacheFile: File? = null) {
         (0 until rows.length()).map { Song.fromJson(rows.getJSONObject(it)) }
     }.getOrDefault(emptyList())
 
-    fun scan(config: OpenListConfig, catalog: IgebaCatalog): List<Song> {
+    fun scan(config: OpenListConfig, catalog: SongCatalog): List<Song> {
         if (config.server.isBlank()) return emptyList()
         val client = OpenListClient(config)
         val pending = java.util.ArrayDeque<String>()
@@ -52,7 +52,7 @@ internal class OpenListCatalog(private val cacheFile: File? = null) {
         return songs
     }
 
-    fun resolve(config: OpenListConfig, entries: List<Song>, catalog: IgebaCatalog): List<Song> =
+    fun resolve(config: OpenListConfig, entries: List<Song>, catalog: SongCatalog): List<Song> =
         LocalSongResolver.resolveEntries(entries.map { entry ->
             val path = checkNotNull(entry.openListPath)
             LocalSongResolver.Entry(path, entry.filename ?: path.substringAfterLast('/'), entry)

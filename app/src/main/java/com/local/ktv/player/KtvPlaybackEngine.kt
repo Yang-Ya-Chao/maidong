@@ -28,6 +28,8 @@ internal interface PlaybackBackend {
     fun setVolume(left: Float, right: Float)
     fun setTone(step: Int)
     fun audioTrackCount(): Int
+    /** 当前选中音频流的声道数（0 = 未知/未就绪）。用于老歌声道分离探测。 */
+    fun audioChannelCount(): Int
     fun selectAudioTrack(original: Boolean): Boolean
     fun selectAudioChannel(channel: Int, volume: Float)
     fun release()
@@ -45,6 +47,9 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
     private var generation = 0L
     private var released = false
     private var native = false
+
+    /** 当前媒体是否为 YC 加密流（.yc 直链）。加密流只能由 ExoPlayer + 解密 DataSource 播放。 */
+    private var encrypted = false
     private var readyNotified = false
     private var recovering = false
     private var pendingPosition = 0
@@ -88,6 +93,8 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
         pendingPosition = 0
         playIntent = false
         original = null
+        // YC 加密流只有 ExoPlayer + 解密 DataSource 能播，FFmpeg 内核拿到的是密文。
+        encrypted = isYcPath(value)
         decoderMode = PlaybackDecoderSettings.load(appContext)
         open(decoderMode == PlaybackDecoderMode.SOFTWARE)
     }
@@ -96,22 +103,23 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
         val media = uri ?: return
         compatibilityProbe?.release()
         compatibilityProbe = null
-        val changedEngine = backend != null && native != useNative
+        val nativeAllowed = useNative && !encrypted
+        val changedEngine = backend != null && native != nativeAllowed
         backend?.release()
         backend = null
         if (changedEngine && !audioOnly) target?.recreateDecoderSurface()
-        native = useNative
+        native = nativeAllowed
         val token = generation
         val created = try {
             if (native) NativePlaybackEngine(appContext, audioOnly) else ExoPlaybackEngine(appContext, audioOnly)
         } catch (failure: Exception) {
-            if (!native && decoderMode == PlaybackDecoderMode.AUTO) { open(true); return }
+            if (!native && !encrypted && decoderMode == PlaybackDecoderMode.AUTO) { open(true); return }
             recovering = false
             recovery?.invoke(false)
             error?.onError(null, MediaPlayer.MEDIA_ERROR_UNKNOWN, 4001)
             return
         } catch (failure: LinkageError) {
-            if (!native && decoderMode == PlaybackDecoderMode.AUTO) { open(true); return }
+            if (!native && !encrypted && decoderMode == PlaybackDecoderMode.AUTO) { open(true); return }
             recovering = false
             recovery?.invoke(false)
             error?.onError(null, MediaPlayer.MEDIA_ERROR_UNKNOWN, 4001)
@@ -135,7 +143,7 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
         }
         fun failed(what: Int, extra: Int) {
             if (!current()) return
-            if (!native && decoderMode == PlaybackDecoderMode.AUTO) {
+            if (!native && !encrypted && decoderMode == PlaybackDecoderMode.AUTO) {
                 if (recovering) return
                 pendingPosition = created.currentPosition.coerceAtLeast(0)
                 recovering = true
@@ -151,7 +159,7 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
         }
         created.setOnPreparedListener {
             if (current()) {
-                if (!native && created.audioTrackCount() == 0) {
+                if (!native && !encrypted && created.audioTrackCount() == 0) {
                     // Some extractors silently omit unsupported audio (for example MP1 in MKV).
                     // Probe only this ambiguous case, without playing PCM or opening a video surface.
                     val probe = NativePlaybackEngine(appContext, audioOnly = true)
@@ -202,6 +210,9 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
             open(mode == PlaybackDecoderMode.SOFTWARE)
         }
     }
+
+    /** 当前是否播放 YC 加密流（对外只读，供 UI 展示内核信息）。 */
+    val isEncryptedStream: Boolean get() = encrypted
     fun start() { if (!released) { playIntent = true; backend?.start() } }
     fun pause() { if (!released) { playIntent = false; backend?.pause() } }
     fun seekTo(positionMs: Int) {
@@ -224,6 +235,7 @@ class KtvPlaybackEngine(context: Context, private val audioOnly: Boolean = false
     }
     fun setTone(step: Int) { tone = step.coerceIn(-5, 5); backend?.setTone(tone) }
     fun audioTrackCount(): Int = backend?.audioTrackCount() ?: 0
+    fun audioChannelCount(): Int = backend?.audioChannelCount() ?: 0
     fun selectAudioTrack(original: Boolean): Boolean {
         this.original = original
         return backend?.selectAudioTrack(original) == true

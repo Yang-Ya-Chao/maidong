@@ -146,6 +146,11 @@ internal class NativePlaybackEngine(context: Context, private val audioOnly: Boo
         if (!released) session?.setPitch(tone)
     }
     override fun audioTrackCount(): Int = session?.audioTracks ?: 0
+    /**
+     * 原生 FFmpeg 引擎不参与老歌声道分离探测（返回 0）。
+     * YC 加密流只能走 ExoPlayer，那一路已有真实声道数。
+     */
+    override fun audioChannelCount(): Int = 0
     override fun selectAudioTrack(original: Boolean): Boolean {
         val current = session ?: return false
         if (current.audioTracks < 2) return false
