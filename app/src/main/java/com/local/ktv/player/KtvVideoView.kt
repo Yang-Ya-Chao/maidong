@@ -55,6 +55,7 @@ class KtvVideoView @JvmOverloads constructor(
     fun setTone(step: Int) = engine?.setTone(step) ?: Unit
     fun selectAudioTrack(original: Boolean): Boolean = engine?.selectAudioTrack(original) == true
     fun audioTrackCount(): Int = engine?.audioTrackCount() ?: 0
+    fun audioChannelCount(): Int = engine?.audioChannelCount() ?: 0
     fun selectAudioChannel(channel: Int, volume: Float) = engine?.selectAudioChannel(channel, volume) ?: Unit
     val isPlaying: Boolean get() = engine?.isPlaying == true
     val currentPosition: Int get() = engine?.currentPosition ?: 0

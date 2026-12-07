@@ -107,6 +107,8 @@ object SongOkDownloadManager {
         }
     }
     @JvmStatic fun isDownloaded(song: Song): Boolean {
+        // YC 曲库为在线播放，编号空间与 i歌霸本地文件不同，禁止按编号误判为已下载
+        if (song.id?.startsWith("${YcCatalogIds.PREFIX}:") == true) return false
         if (song.hasLocalFile()) return true
         val name = getLocalFile(song).name
         for (directory in cacheDirectories()) {

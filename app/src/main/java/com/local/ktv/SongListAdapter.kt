@@ -314,6 +314,7 @@ class SongListAdapter(
             views.online.text = when (state.source) {
                 "local" -> "本地"
                 "nas" -> "NAS 直读"
+                "yc" -> "在线播放"
                 else -> "需下载"
             }
             views.online.setTextColor(if (state.source == "online")

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- YC 账号对话框专用配色（独立命名，不动项目既有 ktv_* / 通用色板） -->
+<resources>
+    <!-- 文字 -->
+    <color name="yc_text">#FFD7DDE5</color>
+    <color name="yc_muted">#FF9AA5B1</color>
+    <color name="yc_muted2">#FF6B7684</color>
+
+    <!-- 强调色（电解青，与 YC 客户端一致） -->
+    <color name="yc_accent">#FF35D6C0</color>
+    <color name="yc_on_accent">#FF04231F</color>
+
+    <!-- 面 / 描边 -->
+    <color name="yc_surface">#FF181C21</color>
+    <color name="yc_surface2">#FF232932</color>
+    <color name="yc_line">#33FFFFFF</color>
+    <color name="yc_line2">#1FFFFFFF</color>
+
+    <!-- 状态 -->
+    <color name="yc_red">#FFE5646F</color>
+    <color name="yc_green">#FF3FBF9A</color>
+</resources>
