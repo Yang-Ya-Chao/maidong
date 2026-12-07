@@ -68,16 +68,18 @@ class SongLibrary {
     }
 
     /** 仅在新曲库打开成功后提交切换，启动时则先恢复已保存的选择。 */
-    fun activateCatalog(source: String, catalog: SongCatalog) {
+    fun activateCatalog(source: String, catalog: SongCatalog): SongCatalog {
         val previous = muse
         muse = catalog
         catalogSource = if (catalog is YcIndexCatalog) source else CATALOG_SOURCE_IGEBA
         appContext?.getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)?.edit()
             ?.putString(KEY_SOURCE, catalogSource)?.apply()
-        previous.close()
+        return previous
     }
 
-    fun selectCatalogSource(source: String) = activateCatalog(source, createCatalog(source))
+    fun selectCatalogSource(source: String) {
+        activateCatalog(source, createCatalog(source)).close()
+    }
     /** 启动时恢复上次选择的曲库来源 */
     fun restoreCatalogSource(context: android.content.Context) {
         appContext = context.applicationContext

@@ -15,11 +15,11 @@ internal object YcLoginDialog {
     private val io = Executors.newSingleThreadExecutor()
 
     sealed interface Result {
-        data class LoggedIn(val user: YcUserInfo) : Result
+        data class LoggedIn(val user: YcUserInfo, val credentialsSaved: Boolean) : Result
     }
 
-    fun show(activity: Activity, account: String, password: String, remember: Boolean, onResult: (Result?) -> Unit) {
-        form(activity, false, account, password, remember, onResult)
+    fun show(activity: Activity, account: String, remember: Boolean, onResult: (Result?) -> Unit) {
+        form(activity, false, account, "", remember, onResult)
     }
 
     private fun form(
@@ -34,7 +34,7 @@ internal object YcLoginDialog {
         val account = layout.input("YC 账号", InputType.TYPE_CLASS_TEXT).apply { setText(initialAccount) }
         val password = layout.input("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
             .apply { setText(initialPassword) }
-        val remember = layout.checkBox("记住密码，重启后自动登录", initialRemember)
+        val remember = layout.checkBox("加密保存密码，重启后自动登录", initialRemember)
         val nickname = if (registration) layout.input("昵称（选填）", InputType.TYPE_CLASS_TEXT) else null
         val status = layout.status(if (registration) "注册完成后将自动登录。" else "登录后即可使用 YC 曲库。")
         val submit = layout.button(if (registration) "注册" else "登录")
@@ -80,16 +80,16 @@ internal object YcLoginDialog {
                         YcAccount.register(activity, name, secret, displayName)
                         registrationSucceeded = true
                     }
-                    YcAccount.login(activity, name, secret).also { check(it.id > 0) { "YC 登录返回无效账号" } }
+                    val user = YcAccount.login(activity, name, secret).also { check(it.id > 0) { "YC 登录返回无效账号" } }
+                    Result.LoggedIn(user, YcAccount.saveCredentials(activity, name, secret, rememberPassword))
                 }
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed || !dialog.isShowing) return@runOnUiThread
                     if (registrationSucceeded) registeredAccount = name
-                    result.onSuccess { user ->
-                        YcAccount.saveCredentials(activity, name, secret, rememberPassword)
+                    result.onSuccess { login ->
                         handoff = true
                         dialog.dismiss()
-                        onResult(Result.LoggedIn(user))
+                        onResult(login)
                     }.onFailure {
                         busy = false
                         dialog.setCancelable(true)
