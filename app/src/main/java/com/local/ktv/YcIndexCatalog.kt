@@ -27,58 +27,34 @@ import java.util.concurrent.Executors
  */
 class YcIndexCatalog(private val context: Context) : SongCatalog {
 
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "yc-catalog-io").apply { isDaemon = true } }
-
     @Volatile private var idx: YcSongIndex.Idx? = null
     @Volatile private var version: String = ""
-    @Volatile private var ready = false
 
-    /** 索引下载进度回调（0..1），供 UI 展示 */
+    /** 下载与解析进度（0..100），完整索引就绪时才报告 100。 */
     @Volatile var onProgress: ((Int) -> Unit)? = null
 
-    override fun open(): Boolean {
-        if (ready) return true
-        // 服务端索引直链已强制鉴权：未登录 YC 账号不允许拉索引
-        if (!YcAccount.loggedIn) {
-            Log.w(TAG, "未登录 YC 账号，拒绝拉取曲库索引")
-            return false
-        }
-        val ver = YcAccount.songDbVersion()
-        if (ver.isEmpty()) {
-            Log.w(TAG, "无法获取曲库版本")
-            return false
-        }
-        version = ver
-        val cache = YcSongIndex.cacheFile(context, ver)
-        // 缓存不存在则先下载；已存在则直接载入
-        if (!cache.isFile || !YcSongIndex.validateCacheFile(cache)) {
-            if (!downloadIndex(ver, cache)) return false
-        }
-        val loaded = YcSongIndex.load(context, ver) ?: return false
+    override fun open(): Boolean = idx != null || refresh()
+
+    override fun close() {
+        idx = null
+    }
+
+    /** 同版复用，新版完整解析并落盘后才替换当前索引。 */
+    fun refresh(): Boolean {
+        if (!YcAccount.loggedIn) return false
+        val nextVersion = YcAccount.songDbVersion()
+        if (nextVersion.isEmpty()) return false
+        if (idx != null && version == nextVersion) return true
+        val cache = YcSongIndex.cacheFile(context, nextVersion)
+        val loaded = YcSongIndex.load(cache) ?: downloadIndex(cache) ?: return false
+        version = nextVersion
         idx = loaded
-        ready = true
-        Log.i(TAG, "YC 曲库就绪：${loaded.songCount}首")
+        onProgress?.invoke(100)
+        Log.i(TAG, "YC 曲库就绪：${loaded.songCount}首，索引版本 $nextVersion")
         return true
     }
 
-    override fun close() {
-        ready = false
-        idx = null
-    }
-
-    /** 强制重新下载索引并载入（手动更新曲库） */
-    fun refresh(): Boolean {
-        if (!YcAccount.loggedIn) {
-            Log.w(TAG, "未登录 YC 账号，拒绝更新曲库索引")
-            return false
-        }
-        ready = false
-        idx = null
-        YcSongIndex.invalidate(context)
-        return open()
-    }
-
-    override fun isAvailable(): Boolean = ready && idx != null
+    override fun isAvailable(): Boolean = idx != null
 
     override fun dbFile(): File = YcSongIndex.cacheFile(context, version)
 
@@ -88,52 +64,51 @@ class YcIndexCatalog(private val context: Context) : SongCatalog {
 
     // ---------------- 索引下载 ----------------
 
-    /** 下载索引缓存（先写 .tmp 再改名，避免半截文件被当成完整缓存） */
-    private fun downloadIndex(ver: String, target: File): Boolean {
+    private fun downloadIndex(target: File): YcSongIndex.Idx? {
         val url = YcAccount.songIndexUrl()
-        if (url.isEmpty()) {
-            Log.w(TAG, "未取到索引直链")
-            return false
-        }
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        return try {
+        if (url.isEmpty()) return null
+        val tmp = File.createTempFile("yc-index-", ".tmp", target.parentFile)
+        try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 120_000
                 instanceFollowRedirects = true
-                requestMethod = "GET"
                 setRequestProperty("User-Agent", YcDataSourceFactory.USER_AGENT)
             }
-            val total = conn.contentLengthLong
-            var downloaded = 0L
-            conn.inputStream.use { input ->
-                FileOutputStream(tmp).use { out ->
-                    val buf = ByteArray(1 shl 18)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        downloaded += n
-                        if (total > 0) onProgress?.invoke(((downloaded * 100) / total).toInt().coerceAtMost(99))
+            try {
+                val total = conn.contentLengthLong
+                var downloaded = 0L
+                var reported = -1
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        val buffer = ByteArray(1 shl 18)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count == -1) break
+                            out.write(buffer, 0, count)
+                            downloaded += count
+                            if (total > 0) {
+                                val progress = ((downloaded * 100) / total).toInt().coerceAtMost(99)
+                                if (progress != reported) {
+                                    reported = progress
+                                    onProgress?.invoke(progress)
+                                }
+                            }
+                        }
                     }
                 }
+                check(total < 0 || total == downloaded) { "YC 索引下载不完整" }
+            } finally {
+                conn.disconnect()
             }
-            conn.disconnect()
-            if (!YcSongIndex.validateCacheFile(tmp)) {
-                tmp.delete()
-                Log.w(TAG, "下载的索引文件校验失败")
-                return false
-            }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            onProgress?.invoke(100)
-            true
+            val loaded = YcSongIndex.load(tmp) ?: return null
+            check(tmp.renameTo(target)) { "无法保存 YC 曲库索引" }
+            return loaded
         } catch (e: Exception) {
+            Log.w(TAG, "索引下载失败", e)
+            return null
+        } finally {
             tmp.delete()
-            Log.w(TAG, "索引下载失败: ${e.message}")
-            false
         }
     }
 

@@ -518,9 +518,7 @@ class MainActivity : AppCompatActivity() {
         databaseBootstrapRunning = true
         val ycMode = library.catalogSource == SongLibrary.CATALOG_SOURCE_YC
         showDatabaseLoading(true, if (ycMode) "正在准备 YC 曲库..." else "正在初始化曲库...", null)
-        library.onCatalogProgress = { value ->
-            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
-        }
+        library.onCatalogProgress = ::showYcCatalogProgress
         io.execute {
             val cleanup = runCatching { LegacyStorageUpgrade.clearOldDownloads(stateDatabase) }
             if (cleanup.isFailure) {
@@ -537,18 +535,14 @@ class MainActivity : AppCompatActivity() {
                     Log.i(TAG, "旧缓存已清理：${result.files} 个文件，${result.bytes} 字节")
                 }
             }
-            val installed = runCatching { CatalogAssets.install() }
-            val bootstrapError: Throwable? = installed.exceptionOrNull()
-            // YC 曲库依赖登录态（服务端索引直链强制鉴权）。重启后登录态归零，
-            // 这里先用记住的凭据静默重登，避免卡在「未找到可用曲库」。
-            var authFailed = false
-            if (ycMode) {
-                if (!YcAccount.tryAutoLogin(applicationContext)) {
-                    authFailed = true
-                    Log.w(TAG, "YC 曲库未登录且自动重登失败，等待用户登录")
-                }
-            }
-            val ok = !authFailed && installed.isSuccess && library.muse.open()
+            val opened = runCatching {
+                if (!ycMode) CatalogAssets.install()
+                if (ycMode && !YcAccount.tryAutoLogin(applicationContext)) false
+                else library.muse.open()
+            }.onFailure { Log.e(TAG, "曲库初始化失败", it) }
+            val ok = opened.getOrDefault(false)
+            val authFailed = ycMode && !YcAccount.loggedIn
+            val bootstrapError = opened.exceptionOrNull()
 
             if (ok) {
                 val migration = runCatching { PersonalMediaMigration.migrate(store, library.muse, currentSong) }
@@ -559,6 +553,8 @@ class MainActivity : AppCompatActivity() {
             val count = if (ok) library.muse.songCount() else 0
             if (ok) warmRemoteBrowseCache(count)
             main.post {
+                if (isFinishing || isDestroyed) return@post
+                library.onCatalogProgress = null
                 databaseBootstrapRunning = false
                 if (ok) {
                     refreshLibrary {
@@ -578,7 +574,7 @@ class MainActivity : AppCompatActivity() {
                     showDatabaseAuthFailure()
                 } else {
                     val reason = bootstrapError?.message.orEmpty().ifBlank { "未找到可用曲库" }
-                    showDatabaseLoadingFailure("曲库初始化失败：$reason")
+                    showDatabaseLoadingFailure("曲库初始化失败：$reason", if (ycMode) ::restoreIgebaCatalog else null)
                 }
             }
         }
@@ -591,21 +587,32 @@ class MainActivity : AppCompatActivity() {
         IgebaApiClient.cancelCatalogRequests()
     }
 
-    /** 重新下载 YC 全量索引并刷新浏览页 */
+    private fun showYcCatalogProgress(value: Int) {
+        main.post {
+            if (isFinishing || isDestroyed || !databaseBootstrapRunning) return@post
+            val message = if (value == 100) "YC 曲库索引已就绪" else "正在下载 YC 曲库索引... $value%"
+            showDatabaseLoading(true, message, value)
+        }
+    }
+
+    /** 更新 YC 索引并刷新浏览页。 */
     private fun updateYcCatalog() {
         if (databaseBootstrapRunning) { toast("曲库正在处理，请稍后重试"); return }
         val catalog = library.muse as? YcIndexCatalog
         if (catalog == null) { toast("当前曲库不是 YC 曲库"); return }
-        if (!YcAccount.loggedIn) { toast("请先在「YC 账号」中登录"); showYcAccountDialog(); return }
+        if (!YcAccount.loggedIn) {
+            showYcAccountDialog(afterLogin = ::updateYcCatalog)
+            return
+        }
         databaseBootstrapRunning = true
         showDatabaseLoading(true, "正在检查 YC 曲库更新…", null)
-        library.onCatalogProgress = { value ->
-            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
-        }
+        library.onCatalogProgress = ::showYcCatalogProgress
         io.execute {
             val ok = runCatching { catalog.refresh() }.getOrDefault(false)
             val count = if (ok) catalog.songCount() else 0
             main.post {
+                if (isFinishing || isDestroyed) return@post
+                library.onCatalogProgress = null
                 databaseBootstrapRunning = false
                 showDatabaseLoading(false, "", null)
                 if (!ok) {
@@ -5032,7 +5039,7 @@ class MainActivity : AppCompatActivity() {
     private fun downloadSong(song: Song, extraCallback: DownloadCallback? = null, storageChecked: Boolean = false) {
         if (!song.isOpenList() && song.sourceSongNumber != null && IgebaAccount.session == null) {
             toast("请先登录 i歌霸账号")
-            IgebaAccountDialog.show(this) { refreshSongAdapter() }
+            showIgebaAccountDialog { refreshSongAdapter() }
             extraCallback?.onDownloadFailed(song, "请先登录 i歌霸账号")
             return
         }
@@ -8356,7 +8363,7 @@ class MainActivity : AppCompatActivity() {
 
         val entries = listOf(
             SettingsEntry(R.drawable.ott_ic_about_us, "i歌霸账号", IgebaAccount.session?.let { "已登录：${it.nickname}" } ?: "登录或注册自己的账号", "设置") {
-                IgebaAccountDialog.show(this) { showSettingsPage(false) }
+                showIgebaAccountDialog { showSettingsPage(false) }
             },
             SettingsEntry(
                 R.drawable.ott_ic_about_us,
@@ -8364,7 +8371,7 @@ class MainActivity : AppCompatActivity() {
                 YcAccount.user?.let { "已登录：${it.account}　${it.groupLabel()}" } ?: "登录或注册 YC 账号",
                 "设置",
             ) {
-                showYcAccountDialog()
+                showYcAccountSettings()
             },
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
@@ -8391,22 +8398,63 @@ class MainActivity : AppCompatActivity() {
         activeSettingsEntries.getOrNull(position)?.action?.invoke()
     }
 
-    /** YC 账号：登录 / 注册（自绘遥控键盘）。登录后展示账号与用户组信息。 */
-    private fun showYcAccountDialog() {
+    private fun confirmCatalogAfterLogin(source: String) {
+        if (library.catalogSource == source) return
+        val name = if (source == SongLibrary.CATALOG_SOURCE_YC) "YC" else "i歌霸"
+        AlertDialog.Builder(this)
+            .setTitle("切换到${if (source == SongLibrary.CATALOG_SOURCE_YC) " YC" else "i歌霸"}曲库？")
+            .setMessage("$name 已登录。可以现在切换，也可以稍后在数据设置中切换。")
+            .setNegativeButton("保持当前曲库", null)
+            .setPositiveButton("切换") { _, _ -> applyCatalogSource(source) }
+            .create().showForTv()
+    }
+
+    private fun showIgebaAccountDialog(onChanged: () -> Unit) {
+        IgebaAccountDialog.show(this) {
+            onChanged()
+            if (IgebaAccount.session != null) confirmCatalogAfterLogin(SongLibrary.CATALOG_SOURCE_IGEBA)
+        }
+    }
+
+    private fun showYcAccountSettings() {
+        val user = YcAccount.user
+        if (user == null || !YcAccount.loggedIn) {
+            showYcAccountDialog()
+            return
+        }
+        AlertDialog.Builder(this).setTitle("YC 账号")
+            .setMessage("当前账号：${user.account}\n${user.groupLabel()}")
+            .setPositiveButton("关闭", null)
+            .setNegativeButton("切换账号") { _, _ -> showYcAccountDialog() }
+            .create().showForTv()
+    }
+
+    private fun showYcAccountDialog(
+        onCancel: () -> Unit = {},
+        afterLogin: () -> Unit = {
+            showSettingsPage(false)
+            confirmCatalogAfterLogin(SongLibrary.CATALOG_SOURCE_YC)
+        },
+    ) {
         YcLoginDialog.show(
             this,
             YcAccount.account,
             YcAccount.password,
             YcAccount.remembered,
         ) { result ->
+            if (isFinishing || isDestroyed) return@show
             when (result) {
                 is YcLoginDialog.Result.LoggedIn -> {
                     YcAccount.applyLogin(result.user)
-                    toast("已登录：${result.user.account}　${result.user.groupLabel()}")
-                    showSettingsPage(false)
+                    if (YcAccount.loggedIn) {
+                        toast("已登录：${result.user.account}　${result.user.groupLabel()}")
+                        afterLogin()
+                    } else {
+                        toast("YC 登录返回无效账号")
+                        onCancel()
+                    }
                 }
-                is YcLoginDialog.Result.Registered -> toast(result.message)
-                null -> Unit
+                null -> onCancel()
             }
         }
     }
@@ -8438,29 +8486,43 @@ class MainActivity : AppCompatActivity() {
             toast("曲库正在处理，请稍后重试")
             return
         }
-        // YC 曲库需登录后才能拉索引与歌曲直链（服务端已强制鉴权）
         if (source == SongLibrary.CATALOG_SOURCE_YC && !YcAccount.loggedIn) {
-            toast("YC 曲库需先登录 YC 账号")
-            showYcAccountDialog()
+            showYcAccountDialog(afterLogin = { applyCatalogSource(source) })
+            return
+        }
+        if (source == SongLibrary.CATALOG_SOURCE_IGEBA && IgebaAccount.session == null) {
+            IgebaAccountDialog.show(this) {
+                if (IgebaAccount.session != null) applyCatalogSource(source)
+            }
             return
         }
         databaseBootstrapRunning = true
-        library.selectCatalogSource(source)
-        library.onCatalogProgress = { value ->
-            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
-        }
+        val candidate = library.createCatalog(source)
+        library.onCatalogProgress = ::showYcCatalogProgress
         showDatabaseLoading(true, "正在切换曲库...", null)
         io.execute {
-            val ok = runCatching { library.muse.open() }.getOrDefault(false)
-            val count = if (ok) library.muse.songCount() else 0
+            val ok = runCatching {
+                if (source == SongLibrary.CATALOG_SOURCE_IGEBA) CatalogAssets.install()
+                candidate.open()
+            }
+                .onFailure { Log.e(TAG, "切换曲库失败", it) }
+                .getOrDefault(false)
             main.post {
+                if (isFinishing || isDestroyed) {
+                    candidate.close()
+                    return@post
+                }
+                library.onCatalogProgress = null
                 databaseBootstrapRunning = false
                 showDatabaseLoading(false, "", null)
                 if (!ok) {
+                    candidate.close()
                     toast("曲库加载失败，请检查网络后重试")
                     showSettingsSection(1, false)
                     return@post
                 }
+                library.activateCatalog(source, candidate)
+                val count = candidate.songCount()
                 synchronized(browsePageCache) { browsePageCache.clear() }
                 synchronized(browseCountCache) { browseCountCache.clear() }
                 refreshLibrary {
@@ -8966,6 +9028,7 @@ class MainActivity : AppCompatActivity() {
         }
         databaseCancelButton?.apply {
             if (onCancel != null) {
+                text = "取消更新"
                 visibility = View.VISIBLE
                 isEnabled = true
                 setOnClickListener { onCancel() }
@@ -9001,8 +9064,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showDatabaseLoadingFailure(message: String) {
-        showDatabaseLoading(true, "$message\n请检查网络或空间后重试", null)
+    private fun showDatabaseLoadingFailure(message: String, fallback: (() -> Unit)? = null) {
+        showDatabaseLoading(true, "$message\n请检查网络或空间后重试", null, onCancel = fallback)
+        if (fallback != null) databaseCancelButton?.text = "改用 i歌霸曲库"
         databaseLoadingOverlay?.apply {
             isFocusable = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
@@ -9016,53 +9080,41 @@ class MainActivity : AppCompatActivity() {
             }
             requestFocus()
         }
+        if (fallback != null) linkCatalogRecoveryButtons()
+    }
+    private fun restoreIgebaCatalog() {
+        library.selectCatalogSource(SongLibrary.CATALOG_SOURCE_IGEBA)
+        initializeDatabase()
     }
 
-    /**
-     * YC 曲库缺登录态的启动失败页。
-     *
-     * 与「曲库初始化失败」区分开：这里点「重试」永远没用（服务端索引直链强制鉴权），
-     * 所以给出「登录 YC 账号」与「改用 i歌霸曲库」两条出路，避免只能清数据。
-     */
+    /** YC 会话失效时，重新登录或回到本地 i歌霸目录。 */
     private fun showDatabaseAuthFailure() {
         showDatabaseLoading(
             true,
-            "YC 曲库需要登录 YC 账号\n自动登录失败，请手动登录或改用 i歌霸曲库",
-            null
+            "YC 曲库需要登录 YC 账号",
+            null,
+            onCancel = ::restoreIgebaCatalog,
         )
-        databaseLoadingOverlay?.apply {
-            isFocusable = false
-            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-        }
+        databaseCancelButton?.text = "改用 i歌霸曲库"
         databaseRetryButton?.apply {
             visibility = View.VISIBLE
             text = "登录 YC 账号"
             setOnClickListener {
                 isEnabled = false
-                showYcAccountDialogForBootstrap()
+                showYcAccountDialog(onCancel = ::showDatabaseAuthFailure, afterLogin = ::initializeDatabase)
             }
-            requestFocus()
         }
+        linkCatalogRecoveryButtons()
     }
 
-    /** 启动页发起的登录：成功后立即重跑曲库初始化，失败/取消则回到登录页 */
-    private fun showYcAccountDialogForBootstrap() {
-        databaseRetryButton?.isEnabled = true
-        YcLoginDialog.show(
-            this,
-            YcAccount.account,
-            YcAccount.password,
-            YcAccount.remembered,
-        ) { result ->
-            when (result) {
-                is YcLoginDialog.Result.LoggedIn -> {
-                    YcAccount.applyLogin(result.user)
-                    toast("已登录：${result.user.account}　${result.user.groupLabel()}")
-                    initializeDatabase()
-                }
-                else -> showDatabaseAuthFailure()
-            }
-        }
+    private fun linkCatalogRecoveryButtons() {
+        val retry = databaseRetryButton ?: return
+        val fallback = databaseCancelButton ?: return
+        retry.nextFocusUpId = fallback.id
+        retry.nextFocusDownId = fallback.id
+        fallback.nextFocusUpId = retry.id
+        fallback.nextFocusDownId = retry.id
+        retry.requestFocus()
     }
 
     // ===== 设置子功能 (新Tab版) =====
@@ -10130,7 +10182,7 @@ class MainActivity : AppCompatActivity() {
     private fun addToQueue(song: Song) {
         if (!isSongReadyForQueue(song) && !song.isOpenList() && song.sourceSongNumber != null && IgebaAccount.session == null) {
             toast("请先登录 i歌霸账号")
-            IgebaAccountDialog.show(this) { refreshSongAdapter() }
+            showIgebaAccountDialog { refreshSongAdapter() }
             return
         }
         if (orderQueue!!.contains(song)) {
@@ -10369,9 +10421,24 @@ class MainActivity : AppCompatActivity() {
                 activeDatabaseCancelAction?.invoke()
                 return true
             }
+            val retry = databaseRetryButton?.takeIf { it.visibility == View.VISIBLE }
+            val cancel = databaseCancelButton?.takeIf { it.visibility == View.VISIBLE }
+            if (retry != null && cancel != null) {
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_TAB -> {
+                        if (retry.isFocused) cancel.requestFocus() else retry.requestFocus()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (cancel.isFocused) cancel.performClick() else retry.performClick()
+                        return true
+                    }
+                }
+            }
             val targetButton = when {
-                databaseCancelButton?.visibility == View.VISIBLE -> databaseCancelButton
-                databaseRetryButton?.visibility == View.VISIBLE -> databaseRetryButton
+                cancel != null -> cancel
+                retry != null -> retry
                 else -> null
             }
             if (targetButton != null) {
