@@ -132,7 +132,7 @@ internal class ExoPlaybackEngine(context: Context, private val audioOnly: Boolea
             KtvRenderersFactory(appContext, audio, recovery,
                 recovery.mode != PlaybackDecoderMode.SYSTEM && isSoftwareDecoderAvailable()))
             .setTrackSelector(KtvTrackSelector(appContext))
-            .setMediaSourceFactory(DefaultMediaSourceFactory(appContext,
+            .setMediaSourceFactory(DefaultMediaSourceFactory(YcDataSourceFactory(appContext),
                 DefaultExtractorsFactory().setMatroskaExtractorFlags(
                     if (recovery.ignoreMatroskaCues) MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES else 0)))
             .build()
@@ -399,6 +399,23 @@ internal class ExoPlaybackEngine(context: Context, private val audioOnly: Boolea
 
     override fun audioTrackCount(): Int = if (released) 0 else
         player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.sumOf { it.length }
+
+    /**
+     * 当前选中音频流的声道数；老歌声道分离探测依赖它区分立体声与真单声道。
+     * audioFormat 在首帧解码前为 null，此时回退到轨道元数据（与 mpv 的 track-list/channel-count 同思路）。
+     */
+    override fun audioChannelCount(): Int {
+        if (released) return 0
+        player.audioFormat?.channelCount?.takeIf { it > 0 }?.let { return it }
+        val group = player.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO } ?: return 0
+        var best = 0
+        for (index in 0 until group.length) {
+            if (!group.isTrackSupported(index)) continue
+            val count = group.getTrackFormat(index).channelCount
+            if (count > best) best = count
+        }
+        return best
+    }
 
     override fun selectAudioTrack(original: Boolean): Boolean {
         if (released) return false

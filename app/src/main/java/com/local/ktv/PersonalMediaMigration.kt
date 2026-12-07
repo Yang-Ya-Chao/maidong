@@ -1,4 +1,4 @@
-package com.local.ktv
+﻿package com.local.ktv
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
@@ -7,7 +7,7 @@ import java.io.File
 
 /** Read the retired catalog only once to rescue personal references, never to browse or download. */
 object PersonalMediaMigration {
-    fun migrate(store: KtvStore, catalog: IgebaCatalog, current: Song?): Song? {
+    fun migrate(store: KtvStore, catalog: SongCatalog, current: Song?): Song? {
         val legacyFile = File(AppPaths.databaseDir, "muse.db")
         val retired = legacyFile.takeIf { it.isFile }?.let {
             SQLiteDatabase.openDatabase(it.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
