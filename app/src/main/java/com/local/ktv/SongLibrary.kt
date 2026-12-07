@@ -40,7 +40,50 @@ class SongLibrary {
         cloudSongs.removeAll { it.openListServer == config.server && it.openListPath == path }
     }
 
-    @JvmField val muse = IgebaCatalog()
+    /**
+     * 当前曲库。i歌霸目录与 YC 全量索引共用同一契约，
+     * 切换曲库 = 换一个实现（92 处 muse.xxx() 调用零改动）。
+     */
+    @JvmField var muse: SongCatalog = IgebaCatalog()
+
+    /** 曲库来源：i歌霸 / YC */
+    @Volatile var catalogSource: String = CATALOG_SOURCE_IGEBA
+        private set
+
+    /** 应用上下文（供曲库实现构造用） */
+    @Volatile var appContext: android.content.Context? = null
+
+    /** YC 索引下载进度回调（0..100） */
+    @Volatile var onCatalogProgress: ((Int) -> Unit)? = null
+
+    /**
+     * 切换曲库来源并持久化。
+     * YC 分支需要 Context 构造索引曲库，故 appContext 未就绪时回退 i歌霸。
+     */
+    fun selectCatalogSource(source: String) {
+        val ctx = appContext
+        muse.close()
+        val resolved = if (source == CATALOG_SOURCE_YC && ctx != null) source else CATALOG_SOURCE_IGEBA
+        catalogSource = resolved
+        muse = if (resolved == CATALOG_SOURCE_YC && ctx != null) {
+            YcIndexCatalog(ctx).also { catalog ->
+                catalog.onProgress = { value -> onCatalogProgress?.invoke(value) }
+            }
+        } else {
+            IgebaCatalog()
+        }
+        ctx?.getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)?.edit()
+            ?.putString(KEY_SOURCE, resolved)?.apply()
+    }
+
+    /** 启动时恢复上次选择的曲库来源 */
+    fun restoreCatalogSource(context: android.content.Context) {
+        appContext = context.applicationContext
+        val saved = context.applicationContext
+            .getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_SOURCE, CATALOG_SOURCE_IGEBA) ?: CATALOG_SOURCE_IGEBA
+        if (saved == CATALOG_SOURCE_YC) selectCatalogSource(CATALOG_SOURCE_YC)
+    }
 
     fun ensureDirs() {
         rootDir.mkdirs()
@@ -121,11 +164,20 @@ class SongLibrary {
     }
 
     companion object {
+        /** 曲库来源标识 */
+        const val CATALOG_SOURCE_IGEBA = "igeba"
+        const val CATALOG_SOURCE_YC = "yc"
+
+        private const val PREF_SOURCE = "ktv_catalog_source"
+        private const val KEY_SOURCE = "catalog_source"
+
         internal fun attachPaths(songs: List<Song>, sources: List<Song>): List<Song> {
             if (songs.isEmpty() || sources.isEmpty()) return songs
             val byNumber = sources.filter { !it.sourceSongNumber.isNullOrBlank() }
                 .groupBy { it.sourceSongNumber!! }
             songs.forEach { song ->
+                // YC 曲库编号与 i歌霸编号是两个命名空间，数字可能撞号，禁止跨库挂本地文件
+                if (song.id?.startsWith("${YcCatalogIds.PREFIX}:") == true) return@forEach
                 val copies = byNumber[song.sourceSongNumber] ?: return@forEach
                 val localCopy = copies.firstOrNull { it.hasLocalFile() }
                 val openListCopy = copies.firstOrNull { it.isOpenList() }

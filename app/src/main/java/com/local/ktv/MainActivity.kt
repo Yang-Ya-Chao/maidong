@@ -1,4 +1,4 @@
-package com.local.ktv
+﻿package com.local.ktv
 
 import android.Manifest
 import android.app.AlertDialog
@@ -447,6 +447,8 @@ class MainActivity : AppCompatActivity() {
         }
         store.load()
         loadStateFromStore()
+        // 恢复上次选择的曲库来源（i歌霸目录 / YC 曲库）
+        library.restoreCatalogSource(this)
         stateDatabase = KtvStateDatabase(applicationContext)
         if (clearDownloadsOnBoot) clearDownloadedFilesOnBoot()
         val restoredState = runCatching {
@@ -514,7 +516,11 @@ class MainActivity : AppCompatActivity() {
     private fun initializeDatabase() {
         if (databaseBootstrapRunning) return
         databaseBootstrapRunning = true
-        showDatabaseLoading(true, "正在初始化曲库...", null)
+        val ycMode = library.catalogSource == SongLibrary.CATALOG_SOURCE_YC
+        showDatabaseLoading(true, if (ycMode) "正在准备 YC 曲库..." else "正在初始化曲库...", null)
+        library.onCatalogProgress = { value ->
+            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
+        }
         io.execute {
             val cleanup = runCatching { LegacyStorageUpgrade.clearOldDownloads(stateDatabase) }
             if (cleanup.isFailure) {
@@ -533,7 +539,16 @@ class MainActivity : AppCompatActivity() {
             }
             val installed = runCatching { CatalogAssets.install() }
             val bootstrapError: Throwable? = installed.exceptionOrNull()
-            val ok = installed.isSuccess && library.muse.open()
+            // YC 曲库依赖登录态（服务端索引直链强制鉴权）。重启后登录态归零，
+            // 这里先用记住的凭据静默重登，避免卡在「未找到可用曲库」。
+            var authFailed = false
+            if (ycMode) {
+                if (!YcAccount.tryAutoLogin(applicationContext)) {
+                    authFailed = true
+                    Log.w(TAG, "YC 曲库未登录且自动重登失败，等待用户登录")
+                }
+            }
+            val ok = !authFailed && installed.isSuccess && library.muse.open()
 
             if (ok) {
                 val migration = runCatching { PersonalMediaMigration.migrate(store, library.muse, currentSong) }
@@ -558,6 +573,9 @@ class MainActivity : AppCompatActivity() {
                         persistRuntimeState()
                         if (catalogRefreshPending) refreshCurrentCatalogPage()
                     }
+                } else if (authFailed) {
+                    // 不是网络/空间问题，纯粹缺登录态：给登录入口，而不是让用户反复点「重试」
+                    showDatabaseAuthFailure()
                 } else {
                     val reason = bootstrapError?.message.orEmpty().ifBlank { "未找到可用曲库" }
                     showDatabaseLoadingFailure("曲库初始化失败：$reason")
@@ -571,6 +589,38 @@ class MainActivity : AppCompatActivity() {
         if (!update.cancel()) return
         showDatabaseLoading(true, "正在取消曲库更新…", null)
         IgebaApiClient.cancelCatalogRequests()
+    }
+
+    /** 重新下载 YC 全量索引并刷新浏览页 */
+    private fun updateYcCatalog() {
+        if (databaseBootstrapRunning) { toast("曲库正在处理，请稍后重试"); return }
+        val catalog = library.muse as? YcIndexCatalog
+        if (catalog == null) { toast("当前曲库不是 YC 曲库"); return }
+        if (!YcAccount.loggedIn) { toast("请先在「YC 账号」中登录"); showYcAccountDialog(); return }
+        databaseBootstrapRunning = true
+        showDatabaseLoading(true, "正在检查 YC 曲库更新…", null)
+        library.onCatalogProgress = { value ->
+            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
+        }
+        io.execute {
+            val ok = runCatching { catalog.refresh() }.getOrDefault(false)
+            val count = if (ok) catalog.songCount() else 0
+            main.post {
+                databaseBootstrapRunning = false
+                showDatabaseLoading(false, "", null)
+                if (!ok) {
+                    toast("YC 曲库更新失败，请检查网络")
+                    showSettingsSection(1, false)
+                    return@post
+                }
+                synchronized(browsePageCache) { browsePageCache.clear() }
+                synchronized(browseCountCache) { browseCountCache.clear() }
+                refreshLibrary {
+                    showSettingsSection(1, false)
+                    toast("YC 曲库已是最新，共 $count 首")
+                }
+            }
+        }
     }
 
     private fun updateIgebaCatalog() {
@@ -3795,6 +3845,7 @@ class MainActivity : AppCompatActivity() {
     private fun songSource(song: Song, localFile: Boolean): String = when {
         localFile -> "local"
         song.isOpenList() -> "nas"
+        isYcSong(song) -> "yc"
         else -> "online"
     }
 
@@ -4545,7 +4596,7 @@ class MainActivity : AppCompatActivity() {
         handleSong(song)
     }
 
-    val muse: IgebaCatalog
+    val muse: SongCatalog
         /**
          * 获取 Muse 曲库数据库访问层(供 Fragment 查询歌曲/歌手/排行)。
          * 
@@ -4682,6 +4733,8 @@ class MainActivity : AppCompatActivity() {
                 playLocalFile(song)
             } else if (song.isOpenList()) {
                 playOpenListSong(song)
+            } else if (isYcSong(song)) {
+                playYcSong(song)
             } else {
                 playbackPreparing = true
                 // 统一使用支持断点续传和下载地址重试的下载管理器。
@@ -4695,6 +4748,53 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
             toast("播放失败：" + e.message)
+        }
+    }
+
+    /** 是否为 YC 曲库歌曲（yc: 命名空间） */
+    private fun isYcSong(song: Song): Boolean =
+        song.id?.startsWith("${YcCatalogIds.PREFIX}:song:") == true
+
+    /**
+     * YC 歌曲在线播放（流式解密，不落盘）。
+     *
+     * 流程：TCP 取直链 -> ExoPlayer + YcDataSource（读到的字节实时解密）-> 播放。
+     * 播放不扣点，扣点只发生在下载。
+     */
+    private fun playYcSong(song: Song, startPositionMs: Int = 0) {
+        val generation = playbackGeneration
+        playbackPreparing = true
+        player?.stopPlayback()
+        val songId = song.sourceSongNumber?.toLongOrNull()
+        if (songId == null || songId <= 0L) {
+            playbackPreparing = false
+            toast("歌曲编号无效，无法播放")
+            return
+        }
+        io.execute {
+            val result = runCatching {
+                // 服务端直链接口已强制鉴权：必须带当前登录 userId（未登录会抛异常）
+                val urls = YcAccount.songUrls(songId)
+                val original = urls.first.ifBlank { error("未取到原唱直链") }
+                original
+            }
+            main.post {
+                if (isFinishing || isDestroyed || generation != playbackGeneration || currentSong !== song) return@post
+                result.onSuccess { url ->
+                    setupPlayerListeners(song, startPositionMs, generation)
+                    player!!.setVideoURI(Uri.parse(url))
+                    if (playWhenPrepared) player!!.start()
+                }.onFailure {
+                    playbackPreparing = false
+                    toast("YC 歌曲加载失败：${it.message}")
+                    if (randomPlaybackActive && orderQueue!!.isEmpty()) {
+                        randomFailureStreak++
+                        playNext(allowRandom = randomFailureStreak < 3)
+                    } else {
+                        playNext()
+                    }
+                }
+            }
         }
     }
 
@@ -4837,6 +4937,20 @@ class MainActivity : AppCompatActivity() {
             updateBottomBar(song, playWhenPrepared)
             if (startPositionMs <= 0) showSongIntro(song)
             persistRuntimeState()
+            // ExoPlayer 的 audioFormat 在首帧解码后才就绪；老歌声道探测依赖真实声道数，补挂两次重试
+            if ("自动" == vocalChannelMode && !embeddedDualTrackMode) {
+                val retryChannelProbe = object : Runnable {
+                    var attempt = 0
+                    override fun run() {
+                        if (generation != playbackGeneration || currentSong !== song) return
+                        attempt++
+                        if (applySelectedAudioTrack()) return
+                        if (applyChannelByAccomp()) return
+                        if (attempt < 4) main.postDelayed(this, 500L)
+                    }
+                }
+                main.postDelayed(retryChannelProbe, 500L)
+            }
         })
         player!!.setOnCompletionListener(OnCompletionListener { mp: MediaPlayer? ->
             if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnCompletionListener
@@ -5250,9 +5364,7 @@ class MainActivity : AppCompatActivity() {
         var channelApplied = false
         if (!external && !embedded && "自动" == vocalChannelMode) {
             trackSelected = applySelectedAudioTrack()
-            if (!trackSelected && currentSong != null && currentSong!!.accomp > 0) {
-                channelApplied = applyChannelByAccomp()
-            }
+            if (!trackSelected) channelApplied = applyChannelByAccomp()
         }
         val alternateTrackActive = embedded && originalVocal != embeddedMainTrackOriginal
         val volume = if (external || alternateTrackActive || "静音练唱" == singMode) {
@@ -5272,7 +5384,11 @@ class MainActivity : AppCompatActivity() {
                 channelApplied -> Unit
                 else -> videoPlayer.selectAudioChannel(AudioChannels.AUDIO_CHANNEL_STEREO, volume)
             }
+            Log.i(TAG, "applyPlaybackMode external=$external embedded=$embedded track=$trackSelected " +
+                "channel=$channelApplied mode=$vocalChannelMode original=$originalVocal " +
+                "tracks=${videoPlayer.audioTrackCount()} channels=${videoPlayer.audioChannelCount()}")
         } catch (ignored: Exception) {
+            Log.w(TAG, "applyPlaybackMode 失败", ignored)
         }
         applyVocalVolume()
         Log.i(TAG, "Playback volume music=$musicVolume pcm=${musicVolume / 100f} " +
@@ -5290,33 +5406,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 基于 songs.accomp 字段自动切换原唱/伴奏声道。
-     * 
-     * 
-     * accomp=1:左声道=伴奏,右声道=原唱
-     * accomp=2:左声道=原唱,右声道=伴奏
-     * 
-     * 
-     * 当 originalVocal=true 时,播放原唱声道,静音伴奏声道;
-     * 当 originalVocal=false 时,播放伴奏声道,静音原唱声道。
-     * 
+     * 老歌原唱/伴奏声道切换。
+     *
+     * 判定顺序：
+     * 1. songs.accomp 字段有值（1=左伴右原，2=右伴左原）→ 按字段走；
+     * 2. 否则按运行时探测：单音轨且当前音频流为立体声（声道数>=2）→ 按「左伴右原」约定走。
+     *    真单声道（声道数==1）无法区分原唱/伴奏，不切换。
+     *
+     * 源库 client_songs 没有 accomp 列，YC 歌曲走第 2 条；本地库歌曲走第 1 条。
+     *
      * @return true 表示成功应用声道切换
      */
     private fun applyChannelByAccomp(): Boolean {
         val videoPlayer = player ?: return false
-        if (currentSong == null || currentSong!!.accomp <= 0) return false
-        try {
+        if (currentSong == null) return false
+        // accomp 约定；无字段时统一按「左伴右原」（右声道=原唱）
+        val accomp = if (currentSong!!.accomp > 0) currentSong!!.accomp else 1
+        return try {
             val volume = max(0f, min(1f, musicVolume / 100f))
-            val channel = if (currentSong!!.accomp == 1) {
+            val channel = if (accomp == 1) {
                 if (originalVocal) AudioChannels.AUDIO_CHANNEL_RIGHT else AudioChannels.AUDIO_CHANNEL_LEFT
             } else {
                 if (originalVocal) AudioChannels.AUDIO_CHANNEL_LEFT else AudioChannels.AUDIO_CHANNEL_RIGHT
             }
             videoPlayer.selectAudioChannel(channel, volume)
-            status!!.setText((if (originalVocal) "原唱" else "伴唱") + "(声道" + currentSong!!.accomp + ")")
-            return true
+            val detected = videoPlayer.audioChannelCount()
+            status?.text = (if (originalVocal) "原唱" else "伴唱") +
+                if (currentSong!!.accomp > 0) "(声道$accomp)" else "(声道探测)"
+            Log.i(TAG, "声道切换生效 channel=$channel detected=$detected accomp=$accomp original=$originalVocal")
+            true
         } catch (e: Exception) {
-            return false
+            Log.w(TAG, "声道切换失败", e)
+            false
         }
     }
 
@@ -6060,7 +6181,7 @@ class MainActivity : AppCompatActivity() {
                     song.singer,
                     song.category,
                     song.language,
-                    if (song.remote) "  下载" else "  点歌"
+                    if (song.remote && !isYcSong(song)) "  下载" else "  点歌"
                 )
             )
         }
@@ -8237,6 +8358,14 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(R.drawable.ott_ic_about_us, "i歌霸账号", IgebaAccount.session?.let { "已登录：${it.nickname}" } ?: "登录或注册自己的账号", "设置") {
                 IgebaAccountDialog.show(this) { showSettingsPage(false) }
             },
+            SettingsEntry(
+                R.drawable.ott_ic_about_us,
+                "YC 账号",
+                YcAccount.user?.let { "已登录：${it.account}　${it.groupLabel()}" } ?: "登录或注册 YC 账号",
+                "设置",
+            ) {
+                showYcAccountDialog()
+            },
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
             SettingsEntry(R.drawable.ott_ic_sound, "声音设置") { showSoundSettingsDialog() },
@@ -8262,6 +8391,86 @@ class MainActivity : AppCompatActivity() {
         activeSettingsEntries.getOrNull(position)?.action?.invoke()
     }
 
+    /** YC 账号：登录 / 注册（自绘遥控键盘）。登录后展示账号与用户组信息。 */
+    private fun showYcAccountDialog() {
+        YcLoginDialog.show(
+            this,
+            YcAccount.account,
+            YcAccount.password,
+            YcAccount.remembered,
+        ) { result ->
+            when (result) {
+                is YcLoginDialog.Result.LoggedIn -> {
+                    YcAccount.applyLogin(result.user)
+                    toast("已登录：${result.user.account}　${result.user.groupLabel()}")
+                    showSettingsPage(false)
+                }
+                is YcLoginDialog.Result.Registered -> toast(result.message)
+                null -> Unit
+            }
+        }
+    }
+
+    /** 曲库来源切换：i歌霸目录 / YC 曲库。切换后重载索引并刷新浏览页。 */
+    private fun showCatalogSourceDialog() {
+        val labels = arrayOf("i歌霸目录（本地数据库）", "YC 曲库（服务端全量索引·在线解密播放）")
+        val selected = if (library.catalogSource == SongLibrary.CATALOG_SOURCE_YC) 1 else 0
+        var pending = selected
+        val choices = dialogSingleChoiceGroup(labels, selected) { pending = it }
+        AlertDialog.Builder(this)
+            .setTitle("曲库来源")
+            .setMessage("YC 曲库首次使用需要下载服务端全量索引，之后可离线检索；歌曲为在线解密播放，不落盘。")
+            .setView(choices)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认") { _, _ ->
+                val source = if (pending == 1) SongLibrary.CATALOG_SOURCE_YC else SongLibrary.CATALOG_SOURCE_IGEBA
+                if (source == library.catalogSource) {
+                    showSettingsSection(1, false)
+                } else {
+                    applyCatalogSource(source)
+                }
+            }.create().showForTv()
+    }
+
+    /** 应用曲库来源并重载索引 */
+    private fun applyCatalogSource(source: String) {
+        if (databaseBootstrapRunning) {
+            toast("曲库正在处理，请稍后重试")
+            return
+        }
+        // YC 曲库需登录后才能拉索引与歌曲直链（服务端已强制鉴权）
+        if (source == SongLibrary.CATALOG_SOURCE_YC && !YcAccount.loggedIn) {
+            toast("YC 曲库需先登录 YC 账号")
+            showYcAccountDialog()
+            return
+        }
+        databaseBootstrapRunning = true
+        library.selectCatalogSource(source)
+        library.onCatalogProgress = { value ->
+            main.post { showDatabaseLoading(true, "正在下载 YC 曲库索引... $value%", value) }
+        }
+        showDatabaseLoading(true, "正在切换曲库...", null)
+        io.execute {
+            val ok = runCatching { library.muse.open() }.getOrDefault(false)
+            val count = if (ok) library.muse.songCount() else 0
+            main.post {
+                databaseBootstrapRunning = false
+                showDatabaseLoading(false, "", null)
+                if (!ok) {
+                    toast("曲库加载失败，请检查网络后重试")
+                    showSettingsSection(1, false)
+                    return@post
+                }
+                synchronized(browsePageCache) { browsePageCache.clear() }
+                synchronized(browseCountCache) { browseCountCache.clear() }
+                refreshLibrary {
+                    showSettingsSection(1, false)
+                    toast("已切换到${if (source == SongLibrary.CATALOG_SOURCE_YC) "YC 曲库" else "i歌霸目录"}，共 $count 首")
+                }
+            }
+        }
+    }
+
     private fun showSettingsSection(section: Int, requestInitialFocus: Boolean = true) {
         val names = arrayOf("网络设置", "数据设置", "播放设置", "声音设置", "界面设置")
         currentTabIndex = 8
@@ -8282,11 +8491,25 @@ class MainActivity : AppCompatActivity() {
             1 -> listOf(
                 SettingsEntry(
                     R.drawable.ott_ic_data_upgrade,
+                    "曲库来源",
+                    if (library.catalogSource == SongLibrary.CATALOG_SOURCE_YC)
+                        "YC 曲库（服务端全量索引，在线解密播放）"
+                    else
+                        "i歌霸目录（本地数据库）",
+                    "切换",
+                ) {
+                    showCatalogSourceDialog()
+                },
+                SettingsEntry(
+                    R.drawable.ott_ic_data_upgrade,
                     "曲库",
-                    "数据库 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首",
+                    if (library.catalogSource == SongLibrary.CATALOG_SOURCE_YC)
+                        "YC 索引 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首"
+                    else
+                        "数据库 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首",
                     "更新",
                 ) {
-                    updateIgebaCatalog()
+                    if (library.catalogSource == SongLibrary.CATALOG_SOURCE_YC) updateYcCatalog() else updateIgebaCatalog()
                 },
                 SettingsEntry(R.drawable.ott_ic_data_setting,
                     if (store.downloadToOpenList) "网盘加歌" else "U盘加歌",
@@ -8425,6 +8648,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSaveSongDialog(song: Song) {
+        if (isYcSong(song)) {
+            toast("YC 曲库歌曲为在线解密播放，暂不支持保存到本地")
+            return
+        }
         AlertDialog.Builder(this).setTitle("保存歌曲到")
             .setItems(arrayOf("本地存储", "U盘存储", "OpenList 网盘")) { _, which ->
                 if (which == 2 && openListBrowser.config().server.isBlank()) {
@@ -8782,11 +9009,59 @@ class MainActivity : AppCompatActivity() {
         }
         databaseRetryButton?.apply {
             visibility = View.VISIBLE
+            text = "重试"
             setOnClickListener {
                 isEnabled = false
                 initializeDatabase()
             }
             requestFocus()
+        }
+    }
+
+    /**
+     * YC 曲库缺登录态的启动失败页。
+     *
+     * 与「曲库初始化失败」区分开：这里点「重试」永远没用（服务端索引直链强制鉴权），
+     * 所以给出「登录 YC 账号」与「改用 i歌霸曲库」两条出路，避免只能清数据。
+     */
+    private fun showDatabaseAuthFailure() {
+        showDatabaseLoading(
+            true,
+            "YC 曲库需要登录 YC 账号\n自动登录失败，请手动登录或改用 i歌霸曲库",
+            null
+        )
+        databaseLoadingOverlay?.apply {
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        databaseRetryButton?.apply {
+            visibility = View.VISIBLE
+            text = "登录 YC 账号"
+            setOnClickListener {
+                isEnabled = false
+                showYcAccountDialogForBootstrap()
+            }
+            requestFocus()
+        }
+    }
+
+    /** 启动页发起的登录：成功后立即重跑曲库初始化，失败/取消则回到登录页 */
+    private fun showYcAccountDialogForBootstrap() {
+        databaseRetryButton?.isEnabled = true
+        YcLoginDialog.show(
+            this,
+            YcAccount.account,
+            YcAccount.password,
+            YcAccount.remembered,
+        ) { result ->
+            when (result) {
+                is YcLoginDialog.Result.LoggedIn -> {
+                    YcAccount.applyLogin(result.user)
+                    toast("已登录：${result.user.account}　${result.user.groupLabel()}")
+                    initializeDatabase()
+                }
+                else -> showDatabaseAuthFailure()
+            }
         }
     }
 
@@ -9109,6 +9384,8 @@ class MainActivity : AppCompatActivity() {
             .setTitle("关于麦动")
             .setMessage(
                 "power by 抖音@杨家三郎\n" +
+                    "原项目：https://gitee.com/yangyachao-X/maidong-ktv\n" +
+                    "YC 曲库与 YC 在线解密播放模块由 by耗子 贡献\n" +
                     "此软件免费开源，请勿付费获取\n" +
                     "版本：" + BuildConfig.VERSION_NAME
             )
@@ -9878,7 +10155,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isSongReadyForQueue(song: Song): Boolean =
-        song.isOpenList() || SongOkDownloadManager.isDownloaded(song) || song.hasLocalFile()
+        song.isOpenList() || isYcSong(song) || SongOkDownloadManager.isDownloaded(song) || song.hasLocalFile()
 
     private fun addReadySongToQueue(song: Song) {
         if (orderQueue!!.contains(song)) return

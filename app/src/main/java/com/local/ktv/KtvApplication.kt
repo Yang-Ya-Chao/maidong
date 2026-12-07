@@ -8,6 +8,7 @@ class KtvApplication : Application() {
         super.onCreate()
         instanceRef = this
         IgebaAccount.initialize(this)
+        YcAccount.load(this)
         PersonalMediaStore.init(this)
         CatalogAssets.init(this)
         Log.i(TAG, "KTV application initialized without native services")
