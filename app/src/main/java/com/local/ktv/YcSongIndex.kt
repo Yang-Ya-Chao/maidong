@@ -49,8 +49,6 @@ object YcSongIndex {
         internal val durs: IntArray,
         internal val newFlags: BooleanArray,
         internal val playCounts: IntArray,
-        internal val sids: IntArray,
-        internal val slots: Array<Array<String?>?>,
         internal val titlePost: Map<Char, IntArray>,
         internal val pyPost: Map<Char, IntArray>,
         internal val catePost: Map<String, IntArray>,
@@ -104,11 +102,6 @@ object YcSongIndex {
         }
     }
 
-    @Volatile private var idx: Idx? = null
-    private val lock = Any()
-
-    fun ifReady(): Idx? = idx
-
     private const val MAGIC = 0x53474E44   // "SGND"
     private const val FORMAT = 4
 
@@ -118,51 +111,22 @@ object YcSongIndex {
         return File(context.filesDir, "song_index_$safe.cache")
     }
 
-    /** 头部校验：MAGIC/FORMAT/歌数合法即视为完整下载 */
-    fun validateCacheFile(f: File): Boolean {
-        if (!f.isFile || f.length() < 16) return false
-        try {
-            DataInputStream(BufferedInputStream(FileInputStream(f), 1 shl 20)).use { inp ->
-                if (inp.readInt() != MAGIC) return false
-                if (inp.readInt() != FORMAT) return false
-                val n = inp.readInt()
-                return n in 1..5_000_000
-            }
-        } catch (e: Throwable) {
-            return false
+    /** 完整解析成功后才由调用方启用文件。 */
+    fun load(file: File): Idx? {
+        if (!file.isFile) return null
+        return try {
+            val started = System.currentTimeMillis()
+            val loaded = loadFromCache(file)
+            Log.i(TAG, "索引缓存载入：${loaded.songCount}首，耗时 ${System.currentTimeMillis() - started}ms")
+            loaded
+        } catch (e: Exception) {
+            Log.w(TAG, "无法解析 YC 索引", e)
+            null
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "内存不足，无法载入 YC 索引")
+            null
         }
     }
-
-    /**
-     * 载入索引缓存（秒级）。返回 null 表示缓存缺失/损坏。
-     * 损坏时删除缓存，下次重新下载。
-     */
-    fun load(context: android.content.Context, version: String): Idx? {
-        idx?.let { return it }
-        synchronized(lock) {
-            idx?.let { return it }
-            val f = cacheFile(context, version)
-            if (!f.isFile) return null
-            return try {
-                val t0 = System.currentTimeMillis()
-                val loaded = loadFromCache(f)
-                idx = loaded
-                Log.i(TAG, "索引缓存载入：${loaded.songCount}首，耗时 ${System.currentTimeMillis() - t0}ms")
-                loaded
-            } catch (e: Throwable) {
-                Log.w(TAG, "索引缓存损坏，删除重建: ${e.message}")
-                f.delete()
-                null
-            }
-        }
-    }
-
-    /** 曲库被新版本覆盖后调用：清内存索引 + 删缓存文件 */
-    fun invalidate(context: android.content.Context) {
-        synchronized(lock) { idx = null }
-        context.filesDir.listFiles()?.filter { it.name.startsWith("song_index_") }?.forEach { it.delete() }
-    }
-
     /**
      * 布局：MAGIC→FORMAT→n→ids→durs→playCounts→sids→newFlags(字节)→titles→pys→singers→
      *  cates→langs→slots(mask+非空槽)→titlePost→pyPost→catePost→bySingerName→bySingerId→
@@ -178,45 +142,39 @@ object YcSongIndex {
             val ids = LongArray(n); for (i in 0 until n) ids[i] = inp.readLong()
             val durs = IntArray(n); for (i in 0 until n) durs[i] = inp.readInt()
             val playCounts = IntArray(n); for (i in 0 until n) playCounts[i] = inp.readInt()
-            val sids = IntArray(n); for (i in 0 until n) sids[i] = inp.readInt()
-            val flagBytes = ByteArray(n)
-            inp.readFully(flagBytes)
-            val newFlags = BooleanArray(n) { flagBytes[it].toInt() != 0 }
+            repeat(n) { inp.readInt() }
+            val newFlags = BooleanArray(n) { inp.readUnsignedByte() != 0 }
             val titles = Array(n) { inp.rstr() }
             val pys = Array(n) { inp.rstr() }
-            val singers = Array(n) { inp.rstr() }
-            // 分类归一：源库 category 列混入 711 个纯数字（歌曲编号被误填进分类列）+ 若干歌名/后缀脏值，
-            // 不归一会让分类页出现 60+ 页垃圾卡片；载入时收敛到 19 个真实分类
+            val singers = readSingers(inp, n)
             val cates = Array(n) { normalizeCategory(inp.rstr()) }
-            // 语种归一：源库 language 列混有歌名（"听海(mtv)国语"等），载入时收敛到已知语种
             val langs = Array(n) { normalizeLanguage(inp.rstr()) }
-            val slots = arrayOfNulls<Array<String?>?>(n)
-            for (i in 0 until n) {
+            repeat(n) {
                 val mask = inp.readUnsignedByte()
-                if (mask != 0) {
-                    val s = arrayOfNulls<String>(6)
-                    for (k in 0..5) if (mask and (1 shl (k + 1)) != 0) s[k] = inp.rstr()
-                    slots[i] = s
+                for (slot in 1..6) {
+                    if (mask and (1 shl slot) != 0) inp.skipString()
                 }
             }
-            val titlePost = readCharPost(inp)
-            val pyPost = readCharPost(inp)
-            readStrPost(inp)   // 原始分类倒排（键为未归一的脏值，弃用；下面按归一后的 cates 重建）
-            val bySingerName = readStrPost(inp)
-            val byIdSize = inp.readInt()
+            val titlePost = readCharPost(inp, n)
+            val pyPost = readCharPost(inp, n)
+            repeat(inp.readBoundedCount(n)) {
+                inp.skipString()
+                inp.skipFully(inp.readBoundedCount(n) * Int.SIZE_BYTES)
+            }
+            val bySingerName = readStrPost(inp, n)
+            val byIdSize = inp.readBoundedCount(n)
             val bySingerId = HashMap<Int, IntArray>(byIdSize * 2)
             for (t in 0 until byIdSize) {
                 val k = inp.readInt()
-                val len = inp.readInt()
+                val len = inp.readBoundedCount(n)
                 val arr = IntArray(len)
                 for (j in 0 until len) arr[j] = inp.readInt()
                 bySingerId[k] = arr
             }
             val idKeys = LongArray(n); for (i in 0 until n) idKeys[i] = inp.readLong()
             val idVals = IntArray(n); for (i in 0 until n) idVals[i] = inp.readInt()
-            val catCnt = inp.readInt()
-            repeat(catCnt) { inp.rstr() }   // 原始分类清单（脏值多，弃用；下面按归一后的 cates 重建）
-            val sgCnt = inp.readInt()
+            repeat(inp.readBoundedCount(n)) { inp.skipString() }
+            val sgCnt = inp.readBoundedCount(5_000_000)
             val singerRows = ArrayList<SingerRow>(sgCnt)
             repeat(sgCnt) {
                 val id = inp.readInt()
@@ -234,19 +192,26 @@ object YcSongIndex {
                 val v = cates[i]
                 if (v.isNotEmpty()) cateCntMap[v] = (cateCntMap[v] ?: 0) + 1
             }
+            val categorySizes = HashMap<String, Int>(64)
             for (i in 0 until n) {
-                val v = cates[i]
-                if (v.isEmpty() || v == "其他") continue
-                if ((cateCntMap[v] ?: 0) < CATE_MIN_SONGS && v !in CATE_ORDER) cates[i] = "其他"
+                val category = cates[i]
+                if (category.isEmpty()) continue
+                if (category != "其他" && cateCntMap.getValue(category) < CATE_MIN_SONGS && category !in CATE_ORDER) {
+                    cates[i] = "其他"
+                }
+                val key = cates[i].lowercase()
+                categorySizes[key] = (categorySizes[key] ?: 0) + 1
             }
-            val cateBuf = HashMap<String, ArrayList<Int>>(64)
+            val catePost = categorySizes.mapValues { IntArray(it.value) }
+            categorySizes.keys.forEach { categorySizes[it] = 0 }
             for (i in 0 until n) {
-                val v = cates[i]
-                if (v.isNotEmpty()) cateBuf.getOrPut(v.lowercase()) { ArrayList() }.add(i)
+                if (cates[i].isEmpty()) continue
+                val key = cates[i].lowercase()
+                val next = categorySizes.getValue(key)
+                catePost.getValue(key)[next] = i
+                categorySizes[key] = next + 1
             }
-            val catePost = HashMap<String, IntArray>(cateBuf.size * 2)
-            for ((k, v) in cateBuf) catePost[k] = v.toIntArray()
-            val categories = ArrayList<String>(cateBuf.size)
+            val categories = ArrayList<String>(catePost.size)
             for (name in CATE_ORDER) {
                 val arr = catePost[name.lowercase()]
                 if (arr != null && arr.size >= CATE_MIN_SONGS) categories.add(name)
@@ -259,7 +224,7 @@ object YcSongIndex {
             }
             return Idx(
                 n, ids, titles, singers, pys, cates, langs, durs, newFlags, playCounts,
-                sids, slots, titlePost, pyPost, catePost, bySingerName, bySingerId,
+                titlePost, pyPost, catePost, bySingerName, bySingerId,
                 idKeys, idVals, categories, singerRows,
             )
         }
@@ -267,33 +232,56 @@ object YcSongIndex {
 
     /** Int 字节长前缀 + UTF-8（不用 writeUTF：其 2 字节长前缀上限 64KB） */
     private fun DataInputStream.rstr(): String {
-        val len = readInt()
-        val b = ByteArray(len)
-        readFully(b)
-        return String(b, Charsets.UTF_8)
+        val len = readBoundedCount(1 shl 20)
+        if (len == 0) return ""
+        val bytes = ByteArray(len)
+        readFully(bytes)
+        return String(bytes, Charsets.UTF_8)
     }
 
-    private fun readCharPost(inp: DataInputStream): HashMap<Char, IntArray> {
-        val size = inp.readInt()
+    private fun DataInputStream.readBoundedCount(limit: Int): Int =
+        readInt().also { require(it in 0..limit) { "索引字段长度异常：$it" } }
+
+    private fun DataInputStream.skipFully(length: Int) {
+        var remaining = length
+        while (remaining > 0) {
+            val skipped = skipBytes(remaining)
+            if (skipped == 0) throw java.io.EOFException("YC 索引不完整")
+            remaining -= skipped
+        }
+    }
+
+    private fun DataInputStream.skipString() = skipFully(readBoundedCount(1 shl 20))
+
+    private fun readSingers(inp: DataInputStream, count: Int): Array<String> {
+        val names = HashMap<String, String>()
+        return Array(count) {
+            val name = inp.rstr()
+            names.getOrPut(name) { name }
+        }
+    }
+
+    private fun readCharPost(inp: DataInputStream, songs: Int): HashMap<Char, IntArray> {
+        val size = inp.readBoundedCount(Char.MAX_VALUE.code + 1)
         val out = HashMap<Char, IntArray>(size * 2)
         for (t in 0 until size) {
             val ch = inp.readInt().toChar()
-            val len = inp.readInt()
-            val arr = IntArray(len)
-            for (j in 0 until len) arr[j] = inp.readInt()
+            val arr = IntArray(inp.readBoundedCount(songs)) {
+                inp.readBoundedCount(songs - 1)
+            }
             out[ch] = arr
         }
         return out
     }
 
-    private fun readStrPost(inp: DataInputStream): HashMap<String, IntArray> {
-        val size = inp.readInt()
+    private fun readStrPost(inp: DataInputStream, songs: Int): HashMap<String, IntArray> {
+        val size = inp.readBoundedCount(5_000_000)
         val out = HashMap<String, IntArray>(size * 2)
         for (t in 0 until size) {
             val k = inp.rstr()
-            val len = inp.readInt()
-            val arr = IntArray(len)
-            for (j in 0 until len) arr[j] = inp.readInt()
+            val arr = IntArray(inp.readBoundedCount(songs)) {
+                inp.readBoundedCount(songs - 1)
+            }
             out[k] = arr
         }
         return out

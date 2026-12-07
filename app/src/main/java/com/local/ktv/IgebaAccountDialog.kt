@@ -31,84 +31,20 @@ internal object IgebaAccountDialog {
     }
 
     private fun form(activity: Activity, registration: Boolean, changed: () -> Unit) {
-        val density = activity.resources.displayMetrics.density
-        val pad = (20 * density).toInt()
-        val body = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad / 2, pad, pad / 2)
-        }
-        fun showKeyboard(editor: EditText) {
-            editor.post {
-                if (!editor.hasFocus() || !editor.hasWindowFocus()) return@post
-                val inputMethod = activity.getSystemService(InputMethodManager::class.java)
-                inputMethod?.showSoftInput(editor, 0)
-            }
-        }
-
-        fun input(label: String, type: Int) = EditText(activity).apply {
-            hint = label
-            inputType = type
-            isSingleLine = true
-            isSaveEnabled = false
-            setOnKeyListener { _, keyCode, event ->
-                val confirm = keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
-                    keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
-                if (!confirm) {
-                    return@setOnKeyListener false
-                }
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
-                    showKeyboard(this)
-                }
-                true
-            }
-            body.addView(this)
-        }
-        val account = input(if (registration) "中国大陆手机号" else "手机号、邮箱或用户名",
+        val layout = AccountDialogLayout(activity)
+        val account = layout.input(if (registration) "中国大陆手机号" else "手机号、邮箱或用户名",
             if (registration) InputType.TYPE_CLASS_PHONE else InputType.TYPE_CLASS_TEXT)
-        val password = input("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val remember = CheckBox(activity).apply {
-            text = "加密保存密码，允许下载失败时自动恢复登录"
-            isChecked = false
-            body.addView(this)
-        }
-        val code = if (registration) input("短信验证码", InputType.TYPE_CLASS_NUMBER) else null
-        val status = TextView(activity).apply {
-            text = "登录会话加密保存在本机。勾选后才保存密码；退出登录会删除会话和密码。"
-            body.addView(this)
-        }
-        val send = if (registration) Button(activity).apply { text = "获取验证码"; body.addView(this) } else null
-        val submit = Button(activity).apply {
-            text = if (registration) "注册" else "登录"
-            body.addView(this)
-        }
-        val switch = Button(activity).apply {
-            text = if (registration) "返回登录" else "注册账号"
-            body.addView(this)
-        }
-        val cancel = Button(activity).apply {
-            text = "取消"
-            body.addView(this)
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle(if (registration) "注册 i歌霸账号" else "登录 i歌霸")
-            .setView(ScrollView(activity).apply { addView(body) })
-            .create()
+        val password = layout.input("密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val remember = layout.checkBox("加密保存密码，允许下载失败时自动恢复登录")
+        val code = if (registration) layout.input("短信验证码", InputType.TYPE_CLASS_NUMBER) else null
+        val status = layout.status("登录会话加密保存在本机。勾选后才保存密码；退出登录会删除会话和密码。")
+        val send = if (registration) layout.button("获取验证码") else null
+        val submit = layout.button(if (registration) "注册" else "登录")
+        val switch = layout.button(if (registration) "返回登录" else "注册账号")
+        val cancel = layout.button("取消")
+        val dialog = layout.dialog(if (registration) "注册 i歌霸账号" else "登录 i歌霸")
         dialog.setOnShowListener {
-            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            account.requestFocus()
-            if (account.hasWindowFocus()) {
-                showKeyboard(account)
-            } else {
-                account.viewTreeObserver.addOnWindowFocusChangeListener(
-                    object : ViewTreeObserver.OnWindowFocusChangeListener {
-                        override fun onWindowFocusChanged(hasFocus: Boolean) {
-                            if (!hasFocus) return
-                            account.viewTreeObserver.removeOnWindowFocusChangeListener(this)
-                            showKeyboard(account)
-                        }
-                    }
-                )
-            }
+            layout.focusAccount(dialog, account)
             cancel.setOnClickListener { dialog.dismiss() }
             var busy = false
             var registrationCompleted = false
@@ -179,5 +115,74 @@ internal object IgebaAccountDialog {
             dialog.setOnDismissListener { password.text.clear(); code?.text?.clear() }
         }
         dialog.show()
+    }
+}
+
+internal class AccountDialogLayout(private val activity: Activity) {
+    private val pad = (20 * activity.resources.displayMetrics.density).toInt()
+    private val body = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(pad, pad / 2, pad, pad / 2)
+    }
+
+    fun input(label: String, type: Int) = EditText(activity).apply {
+        hint = label
+        inputType = type
+        isSingleLine = true
+        isSaveEnabled = false
+        setOnKeyListener { _, keyCode, event ->
+            val confirm = keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+            if (!confirm) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) showKeyboard(this)
+            true
+        }
+        body.addView(this)
+    }
+
+    fun checkBox(label: String, checked: Boolean = false) = CheckBox(activity).apply {
+        text = label
+        isChecked = checked
+        body.addView(this)
+    }
+
+    fun status(message: String) = TextView(activity).apply {
+        text = message
+        body.addView(this)
+    }
+
+    fun button(label: String) = Button(activity).apply {
+        text = label
+        body.addView(this)
+    }
+
+    fun dialog(title: String) = AlertDialog.Builder(activity)
+        .setTitle(title)
+        .setView(ScrollView(activity).apply { addView(body) })
+        .create()
+
+    fun focusAccount(dialog: AlertDialog, account: EditText) {
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        account.requestFocus()
+        if (account.hasWindowFocus()) {
+            showKeyboard(account)
+        } else {
+            account.viewTreeObserver.addOnWindowFocusChangeListener(
+                object : ViewTreeObserver.OnWindowFocusChangeListener {
+                    override fun onWindowFocusChanged(hasFocus: Boolean) {
+                        if (!hasFocus) return
+                        account.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+                        showKeyboard(account)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun showKeyboard(editor: EditText) {
+        editor.post {
+            if (!editor.hasFocus() || !editor.hasWindowFocus()) return@post
+            activity.getSystemService(InputMethodManager::class.java)?.showSoftInput(editor, 0)
+        }
     }
 }

@@ -44,7 +44,7 @@ class SongLibrary {
      * 当前曲库。i歌霸目录与 YC 全量索引共用同一契约，
      * 切换曲库 = 换一个实现（92 处 muse.xxx() 调用零改动）。
      */
-    @JvmField var muse: SongCatalog = IgebaCatalog()
+    @JvmField @Volatile var muse: SongCatalog = IgebaCatalog()
 
     /** 曲库来源：i歌霸 / YC */
     @Volatile var catalogSource: String = CATALOG_SOURCE_IGEBA
@@ -56,26 +56,28 @@ class SongLibrary {
     /** YC 索引下载进度回调（0..100） */
     @Volatile var onCatalogProgress: ((Int) -> Unit)? = null
 
-    /**
-     * 切换曲库来源并持久化。
-     * YC 分支需要 Context 构造索引曲库，故 appContext 未就绪时回退 i歌霸。
-     */
-    fun selectCatalogSource(source: String) {
-        val ctx = appContext
-        muse.close()
-        val resolved = if (source == CATALOG_SOURCE_YC && ctx != null) source else CATALOG_SOURCE_IGEBA
-        catalogSource = resolved
-        muse = if (resolved == CATALOG_SOURCE_YC && ctx != null) {
-            YcIndexCatalog(ctx).also { catalog ->
+    fun createCatalog(source: String): SongCatalog {
+        val context = appContext
+        return if (source == CATALOG_SOURCE_YC && context != null) {
+            YcIndexCatalog(context).also { catalog ->
                 catalog.onProgress = { value -> onCatalogProgress?.invoke(value) }
             }
         } else {
             IgebaCatalog()
         }
-        ctx?.getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)?.edit()
-            ?.putString(KEY_SOURCE, resolved)?.apply()
     }
 
+    /** 仅在新曲库打开成功后提交切换，启动时则先恢复已保存的选择。 */
+    fun activateCatalog(source: String, catalog: SongCatalog) {
+        val previous = muse
+        muse = catalog
+        catalogSource = if (catalog is YcIndexCatalog) source else CATALOG_SOURCE_IGEBA
+        appContext?.getSharedPreferences(PREF_SOURCE, android.content.Context.MODE_PRIVATE)?.edit()
+            ?.putString(KEY_SOURCE, catalogSource)?.apply()
+        previous.close()
+    }
+
+    fun selectCatalogSource(source: String) = activateCatalog(source, createCatalog(source))
     /** 启动时恢复上次选择的曲库来源 */
     fun restoreCatalogSource(context: android.content.Context) {
         appContext = context.applicationContext
