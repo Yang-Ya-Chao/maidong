@@ -78,8 +78,7 @@ object YcAccount {
         private set
 
     /** 密码仅在「记住密码」开启时落盘 */
-    @Volatile var password: String = ""
-        private set
+    @Volatile private var password: String = ""
 
     /** 是否勾选了「记住密码」 */
     @Volatile var remembered: Boolean = false
@@ -117,12 +116,13 @@ object YcAccount {
      *
      * @return true 表示当前已登录（原本就登录或重登成功）
      */
+    @Synchronized
     fun tryAutoLogin(context: Context): Boolean {
         if (loggedIn) return true
         if (!remembered || account.isBlank() || password.isBlank()) return false
         return try {
             applyLogin(login(context, account, password))
-            true
+            loggedIn
         } catch (e: Exception) {
             Log.w("YcAccount", "自动重登失败: ${e.message}")
             false
@@ -131,27 +131,45 @@ object YcAccount {
 
     // ---------------- 本地存储 ----------------
 
+    private fun credentialsVault(context: Context) =
+        IgebaSessionVault(context, java.io.File(context.noBackupFilesDir, "yc-credentials.bin"))
+
     fun load(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-        host = prefs.getString(KEY_HOST, DEFAULT_ADDRESS) ?: DEFAULT_ADDRESS
-        account = prefs.getString(KEY_ACCOUNT, "") ?: ""
-        val raw = prefs.getString(KEY_PASSWORD, "") ?: ""
-        remembered = prefs.getBoolean(KEY_REMEMBER, false)
-        password = if (remembered) raw else ""
-        applyAddress(host)
+        applyAddress(prefs.getString(KEY_HOST, DEFAULT_ADDRESS) ?: DEFAULT_ADDRESS)
+        account = prefs.getString(KEY_ACCOUNT, "").orEmpty()
+        val remember = prefs.getBoolean(KEY_REMEMBER, false)
+        val saved = if (remember) runCatching { credentialsVault(context).load() }.getOrNull() else null
+        password = saved?.takeIf { it.optString(KEY_ACCOUNT) == account }?.optString(KEY_PASSWORD).orEmpty()
+        if (remember && password.isEmpty()) {
+            val legacy = prefs.getString(KEY_PASSWORD, "").orEmpty()
+            if (legacy.isNotEmpty() && account.isNotEmpty()) {
+                saveCredentials(context, account, legacy, true)
+                return
+            }
+        }
+        remembered = remember && password.isNotEmpty()
     }
 
-    fun saveCredentials(context: Context, account: String, password: String, remember: Boolean) {
+    /** 写入成功后才启用重启恢复。已登录的应用内会话由服务端登录结果建立。 */
+    fun saveCredentials(context: Context, account: String, password: String, remember: Boolean): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val vault = credentialsVault(context)
+        val saved = runCatching {
+            if (remember) vault.save(JSONObject().put(KEY_ACCOUNT, account).put(KEY_PASSWORD, password))
+            else vault.clear()
+            check(prefs.edit().putString(KEY_ACCOUNT, account).remove(KEY_PASSWORD)
+                .putBoolean(KEY_REMEMBER, remember).commit()) { "YC 账号设置保存失败" }
+        }.onFailure {
+            Log.w("YcAccount", "无法保存 YC 登录设置", it)
+            runCatching { vault.clear() }
+            prefs.edit().putString(KEY_ACCOUNT, account).remove(KEY_PASSWORD).putBoolean(KEY_REMEMBER, false).apply()
+        }.isSuccess
         this.account = account
-        this.password = if (remember) password else ""
-        this.remembered = remember
-        context.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-            .putString(KEY_ACCOUNT, account)
-            .putString(KEY_PASSWORD, if (remember) password else "")
-            .putBoolean(KEY_REMEMBER, remember)
-            .apply()
+        this.remembered = remember && saved
+        this.password = if (this.remembered) password else ""
+        return saved
     }
-
     fun saveHost(context: Context, address: String) {
         host = address
         applyAddress(address)

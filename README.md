@@ -76,7 +76,7 @@
 
 感谢通过 PR 帮助改进麦动 KTV 的贡献者。
 
-- **by耗子** 提供 YC 曲库索引、账号接入和在线流式播放模块。 [HaoZi11111](https://gitee.com/HaoZi11111) · [PR #4](https://gitee.com/yangyachao-X/maidong-ktv/pulls/4)
+- **HaoZi** 提供 YC 曲库索引、账号接入和在线流式播放模块。 [HaoZi11111](https://gitee.com/HaoZi11111) · [PR #4](https://gitee.com/yangyachao-X/maidong-ktv/pulls/4)
 - **survive_thrive** 适配电视存储路径，修复排行榜渲染和手机搜索超时。 [DHJ151250](https://gitee.com/DHJ151250) · [PR #3](https://gitee.com/yangyachao-X/maidong-ktv/pulls/3)
 - **GJtest2024** 修复全屏播放进度条的遥控器焦点与拖动，增加本地、NAS 直读和需下载三种歌曲来源标识。 [GJ20261108](https://gitee.com/GJ20261108) · [PR #1](https://gitee.com/yangyachao-X/maidong-ktv/pulls/1) · [PR #2](https://gitee.com/yangyachao-X/maidong-ktv/pulls/2)
 

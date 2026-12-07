@@ -285,6 +285,7 @@ class MainActivity : AppCompatActivity() {
     private var browseTotalCount = 0
     private var browseRequestVersion = 0
     private data class BrowseCacheKey(
+        val catalog: SongCatalog,
         val mode: String,
         val param: String,
         val language: String,
@@ -297,8 +298,8 @@ class MainActivity : AppCompatActivity() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BrowseCacheKey, BrowsePageResult>?): Boolean =
             size > 48
     }
-    private val browseCountCache = object : LinkedHashMap<String, Int>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean = size > 24
+    private val browseCountCache = object : LinkedHashMap<BrowseCacheKey, Int>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BrowseCacheKey, Int>?): Boolean = size > 24
     }
     private val browseRequestsInFlight = HashSet<BrowseCacheKey>()
     private val browseDisplayRequests = HashMap<BrowseCacheKey, Int>()
@@ -320,6 +321,7 @@ class MainActivity : AppCompatActivity() {
     private var playbackPreparing = false
     private var playWhenPrepared = true
     private var playbackGeneration = 0L
+    @Volatile private var downloadGeneration = 0L
     private val pendingQueueSongIds = LinkedHashSet<String>()
     private val pendingQueueCacheNames = LinkedHashMap<String, String>()
     private var suppressCompletionUntil = 0L
@@ -506,6 +508,15 @@ class MainActivity : AppCompatActivity() {
         // Keep initialization on the loading state until the external catalog is ready.
         // 新歌源在工作线程请求，不依赖旧 JS Bridge。
         initializeDatabase()
+        if (library.catalogSource != SongLibrary.CATALOG_SOURCE_YC && YcAccount.remembered) {
+            io.execute {
+                if (YcAccount.tryAutoLogin(applicationContext)) {
+                    main.post {
+                        if (!isFinishing && !isDestroyed && browseMode == "settings") showSettingsPage(false)
+                    }
+                }
+            }
+        }
         startRemoteServer()
         updateMobileQrOverlay()
         main.postDelayed(remoteNetworkMonitor, 5000)
@@ -563,7 +574,7 @@ class MainActivity : AppCompatActivity() {
                         val restored = currentSong ?: orderQueue?.firstOrNull()
                         if (restored != null) {
                             if (restored.isOpenList() || !restored.remote || restored.sourceSongNumber != null || restored.hasLocalFile()) play(restored)
-                        } else if (autoNext) {
+                        } else if (autoNext && !ycMode) {
                             playRandomLocalSong()
                         }
                         persistRuntimeState()
@@ -712,11 +723,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun warmRemoteBrowseCache(count: Int) {
         val pageSize = IgebaCatalog.PAGE_SIZE
-        val songs = library.attachLocalPaths(library.muse.hotSongs(0, pageSize * 2))
-        synchronized(browseCountCache) { browseCountCache["hot\u0001\u0001全部\u0001"] = count }
+        val catalog = library.muse
+        val songs = library.attachLocalPaths(catalog.hotSongs(0, pageSize * 2))
+        val firstPage = BrowseCacheKey(catalog, "hot", "", "全部", "", 0, pageSize)
+        synchronized(browseCountCache) { browseCountCache[browseCountKey(firstPage)] = count }
         songs.chunked(pageSize).forEachIndexed { page, pageSongs ->
-            val key = BrowseCacheKey("hot", "", "全部", "", page, pageSize)
-            synchronized(browsePageCache) { browsePageCache[key] = BrowsePageResult(pageSongs, count) }
+            synchronized(browsePageCache) { browsePageCache[firstPage.copy(page = page)] = BrowsePageResult(pageSongs, count) }
         }
     }
 
@@ -4884,24 +4896,27 @@ class MainActivity : AppCompatActivity() {
      * 下载歌曲并在完成后自动播放 (旧版，备用)。
      */
     private fun startDownloadAndPlay(song: Song) {
+        val generation = downloadGeneration
         downloadSong(song, object : DownloadCallback {
             override fun onDownloadStart(s: Song) {
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     updateDownloadProgress(s, 0)
                 })
             }
 
             override fun onDownloadProgress(s: Song, progress: Int) {
-                main.post(Runnable { updateDownloadProgress(s, progress) })
+                main.post { if (generation == downloadGeneration) updateDownloadProgress(s, progress) }
             }
 
             override fun onDownloadReadyToPlay(s: Song) {}
             override fun onDownloadComplete(s: Song, localPath: String) {
-                main.post { hideDownloadProgress() }
+                main.post { if (generation == downloadGeneration) hideDownloadProgress() }
             }
 
             override fun onDownloadFailed(s: Song, error: String) {
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     hideDownloadProgress()
                     toast("下载失败: " + error)
                 })
@@ -5043,6 +5058,12 @@ class MainActivity : AppCompatActivity() {
             extraCallback?.onDownloadFailed(song, "请先登录 i歌霸账号")
             return
         }
+        val generation = downloadGeneration
+        fun persistDownload(update: () -> Unit) {
+            if (::stateDatabase.isInitialized) runCatching {
+                stateIo.execute { if (generation == downloadGeneration) update() }
+            }
+        }
         main.removeCallbacks(downloadStatusTicker)
         main.post(downloadStatusTicker)
         val openList = openListBrowser.config()
@@ -5058,23 +5079,23 @@ class MainActivity : AppCompatActivity() {
         if (!store.downloadToOpenList && !storageChecked && autoDeleteSongs && isBelowReservedStorage()) {
             io.execute {
                 purgeColdDownloadedFiles()
-                main.post { downloadSong(song, extraCallback, storageChecked = true) }
+                main.post {
+                    if (generation == downloadGeneration) downloadSong(song, extraCallback, storageChecked = true)
+                }
             }
             return
         }
-        if (::stateDatabase.isInitialized) runCatching {
-            stateIo.execute { stateDatabase.updateDownload(song, "queued", 0) }
-        }
+        persistDownload { stateDatabase.updateDownload(song, "queued", 0) }
         downloads.removeAll { stableId(it.song) == stableId(song) }
         downloads.add(DownloadTask(song).apply { state = "等待" })
         refreshSongAdapter()
         download(song, object : DownloadCallback {
             override fun onDownloadStart(song: Song) {
+                if (generation != downloadGeneration) return
                 if (extraCallback != null) extraCallback.onDownloadStart(song)
-                if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "downloading", 0)
-                }
+                persistDownload { stateDatabase.updateDownload(song, "downloading", 0) }
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     val task = downloads.firstOrNull { stableId(it.song) == stableId(song) }
                         ?: DownloadTask(song).also { downloads.add(it) }
                     task.state = "下载中"
@@ -5087,13 +5108,15 @@ class MainActivity : AppCompatActivity() {
 
             private var lastProgressSave = 0L
             override fun onDownloadProgress(song: Song, progress: Int) {
+                if (generation != downloadGeneration) return
                 if (extraCallback != null) extraCallback.onDownloadProgress(song, progress)
                 val now = System.nanoTime()
                 if (::stateDatabase.isInitialized && now - lastProgressSave >= 1_000_000_000L) {
                     lastProgressSave = now
-                    runCatching { stateDatabase.updateDownload(song, "downloading", progress) }
+                    persistDownload { stateDatabase.updateDownload(song, "downloading", progress) }
                 }
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     for (task in downloads) {
                         if (task.song === song || task.song.id != null && task.song.id == song.id) {
                             task.progress = progress
@@ -5106,16 +5129,17 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onDownloadReadyToPlay(song: Song) {
+                if (generation != downloadGeneration) return
                 if (extraCallback != null) extraCallback.onDownloadReadyToPlay(song)
                 // 后台预下载不能抢占当前播放；当前点播在完整文件落盘后切换。
             }
 
             override fun onDownloadComplete(song: Song, localPath: String) {
+                if (generation != downloadGeneration) return
                 if (extraCallback != null) extraCallback.onDownloadComplete(song, localPath)
-                if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.removeDownload(song)
-                }
+                persistDownload { stateDatabase.removeDownload(song) }
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     downloads.removeAll { stableId(it.song) == stableId(song) }
                     song.path = localPath.takeIf { it.isNotBlank() }
                     io.execute {
@@ -5125,6 +5149,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         library.scanLocal()
                         main.post {
+                            if (generation != downloadGeneration) return@post
                             synchronized(browsePageCache) { browsePageCache.clear() }
                             synchronized(browseCountCache) { browseCountCache.clear() }
                             if (browseMode == "local") reloadCurrentBrowsePage()
@@ -5153,11 +5178,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onDownloadFailed(song: Song, error: String) {
+                if (generation != downloadGeneration) return
                 if (extraCallback != null) extraCallback.onDownloadFailed(song, error)
-                if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "failed", 0, error = error)
-                }
+                persistDownload { stateDatabase.updateDownload(song, "failed", 0, error = error) }
                 main.post(Runnable {
+                    if (generation != downloadGeneration) return@Runnable
                     val wasPendingQueue = pendingQueueSongIds.remove(stableId(song))
                     pendingQueueCacheNames.remove(stableId(song))
                     persistRuntimeState()
@@ -5219,9 +5244,10 @@ class MainActivity : AppCompatActivity() {
             startVocalIfReady()
             return
         }
+        val randomLocalAllowed = allowRandom && library.catalogSource != SongLibrary.CATALOG_SOURCE_YC
         // 队列为空
         if (orderQueue!!.isEmpty()) {
-            if (autoNext && allowRandom) {
+            if (autoNext && randomLocalAllowed) {
                 playRandomLocalSong()
                 return
             }
@@ -5246,7 +5272,7 @@ class MainActivity : AppCompatActivity() {
         // 播放下一首
         if ((!fromCompletion || autoNext) && !orderQueue.isEmpty()) {
             play(orderQueue.get(0))
-        } else if (autoNext && allowRandom && orderQueue.isEmpty()) {
+        } else if (autoNext && randomLocalAllowed && orderQueue.isEmpty()) {
             playRandomLocalSong()
         } else {
             randomPlaybackActive = false
@@ -8439,7 +8465,6 @@ class MainActivity : AppCompatActivity() {
         YcLoginDialog.show(
             this,
             YcAccount.account,
-            YcAccount.password,
             YcAccount.remembered,
         ) { result ->
             if (isFinishing || isDestroyed) return@show
@@ -8447,7 +8472,8 @@ class MainActivity : AppCompatActivity() {
                 is YcLoginDialog.Result.LoggedIn -> {
                     YcAccount.applyLogin(result.user)
                     if (YcAccount.loggedIn) {
-                        toast("已登录：${result.user.account}　${result.user.groupLabel()}")
+                        if (result.credentialsSaved) toast("已登录：${result.user.account}　${result.user.groupLabel()}")
+                        else toast("YC 已登录，自动登录设置保存失败")
                         afterLogin()
                     } else {
                         toast("YC 登录返回无效账号")
@@ -8461,33 +8487,22 @@ class MainActivity : AppCompatActivity() {
 
     /** 曲库来源切换：i歌霸目录 / YC 曲库。切换后重载索引并刷新浏览页。 */
     private fun showCatalogSourceDialog() {
-        val labels = arrayOf("i歌霸目录（本地数据库）", "YC 曲库（服务端全量索引·在线解密播放）")
-        val selected = if (library.catalogSource == SongLibrary.CATALOG_SOURCE_YC) 1 else 0
-        var pending = selected
-        val choices = dialogSingleChoiceGroup(labels, selected) { pending = it }
+        val sources = arrayOf(SongLibrary.CATALOG_SOURCE_IGEBA, SongLibrary.CATALOG_SOURCE_YC)
+        val labels = arrayOf("i歌霸目录（本地数据库）", "YC 曲库（服务端全量索引·在线播放）")
+        var pending = sources.indexOf(library.catalogSource).coerceAtLeast(0)
         AlertDialog.Builder(this)
             .setTitle("曲库来源")
-            .setMessage("YC 曲库首次使用需要下载服务端全量索引，之后可离线检索；歌曲为在线解密播放，不落盘。")
-            .setView(choices)
+            .setSingleChoiceItems(labels, pending) { _, index -> pending = index }
             .setNegativeButton("取消", null)
-            .setPositiveButton("确认") { _, _ ->
-                val source = if (pending == 1) SongLibrary.CATALOG_SOURCE_YC else SongLibrary.CATALOG_SOURCE_IGEBA
-                if (source == library.catalogSource) {
-                    showSettingsSection(1, false)
-                } else {
-                    applyCatalogSource(source)
-                }
-            }.create().showForTv()
+            .setPositiveButton("确认切换") { _, _ -> applyCatalogSource(sources[pending]) }
+            .create().showForTv()
     }
 
     /** 应用曲库来源并重载索引 */
     private fun applyCatalogSource(source: String) {
+        if (source == library.catalogSource) return
         if (databaseBootstrapRunning) {
             toast("曲库正在处理，请稍后重试")
-            return
-        }
-        if (source == SongLibrary.CATALOG_SOURCE_YC && !YcAccount.loggedIn) {
-            showYcAccountDialog(afterLogin = { applyCatalogSource(source) })
             return
         }
         if (source == SongLibrary.CATALOG_SOURCE_IGEBA && IgebaAccount.session == null) {
@@ -8496,17 +8511,18 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        val yc = source == SongLibrary.CATALOG_SOURCE_YC
         databaseBootstrapRunning = true
         val candidate = library.createCatalog(source)
         library.onCatalogProgress = ::showYcCatalogProgress
         showDatabaseLoading(true, "正在切换曲库...", null)
         io.execute {
-            val ok = runCatching {
-                if (source == SongLibrary.CATALOG_SOURCE_IGEBA) CatalogAssets.install()
-                candidate.open()
-            }
-                .onFailure { Log.e(TAG, "切换曲库失败", it) }
-                .getOrDefault(false)
+            val needsLogin = yc && !YcAccount.tryAutoLogin(applicationContext)
+            val opened = if (needsLogin) null else runCatching {
+                if (!yc) CatalogAssets.install()
+                check(candidate.open()) { "未找到可用曲库" }
+                candidate.songCount()
+            }.onFailure { Log.e(TAG, "切换曲库失败", it) }.getOrNull()
             main.post {
                 if (isFinishing || isDestroyed) {
                     candidate.close()
@@ -8515,22 +8531,56 @@ class MainActivity : AppCompatActivity() {
                 library.onCatalogProgress = null
                 databaseBootstrapRunning = false
                 showDatabaseLoading(false, "", null)
-                if (!ok) {
+                if (opened == null) {
                     candidate.close()
-                    toast("曲库加载失败，请检查网络后重试")
-                    showSettingsSection(1, false)
+                    if (needsLogin) showYcAccountDialog(afterLogin = { applyCatalogSource(source) })
+                    else toast("曲库加载失败，请检查网络后重试")
                     return@post
                 }
-                library.activateCatalog(source, candidate)
-                val count = candidate.songCount()
+                val previous = library.activateCatalog(source, candidate)
+                resetCatalogPlayback()
                 synchronized(browsePageCache) { browsePageCache.clear() }
                 synchronized(browseCountCache) { browseCountCache.clear() }
-                refreshLibrary {
-                    showSettingsSection(1, false)
-                    toast("已切换到${if (source == SongLibrary.CATALOG_SOURCE_YC) "YC 曲库" else "i歌霸目录"}，共 $count 首")
-                }
+                showSettingsSection(1, false)
+                toast("已切换到${if (yc) "YC 曲库" else "i歌霸目录"}，共 $opened 首")
+                io.execute { previous.close() }
+                refreshLibrary(null)
             }
         }
+    }
+
+    private fun resetCatalogPlayback() {
+        playbackGeneration++
+        downloadGeneration++
+        randomLocalRequestSerial++
+        browseRequestVersion++
+        playbackPreparing = false
+        playWhenPrepared = false
+        randomPlaybackActive = false
+        main.removeCallbacks(autoFullscreenRunnable)
+        main.removeCallbacks(downloadStatusTicker)
+        releaseVocalPlayer()
+        player?.apply {
+            stopPlayback()
+            recreateDecoderSurface()
+        }
+        currentSong = null
+        orderQueue?.clear()
+        pendingQueueSongIds.clear()
+        pendingQueueCacheNames.clear()
+        val cancelled = downloads.toList()
+        downloads.clear()
+        cancelled.forEach { task ->
+            task.cancelled = true
+            SongOkDownloadManager.cancelDownload(task.song)
+        }
+        if (::stateDatabase.isInitialized) stateIo.execute { stateDatabase.clearDownloads() }
+        loadLyrics(null)
+        hideDownloadProgress()
+        updateBottomBar(null, false)
+        renderQueue()
+        syncPlayerInfo()
+        saveState()
     }
 
     private fun showSettingsSection(section: Int, requestInitialFocus: Boolean = true) {
@@ -9086,6 +9136,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun restoreIgebaCatalog() {
         library.selectCatalogSource(SongLibrary.CATALOG_SOURCE_IGEBA)
+        resetCatalogPlayback()
         initializeDatabase()
     }
 
@@ -9440,8 +9491,6 @@ class MainActivity : AppCompatActivity() {
             .setTitle("关于麦动")
             .setMessage(
                 "power by 抖音@杨家三郎\n" +
-                    "原项目：https://gitee.com/yangyachao-X/maidong-ktv\n" +
-                    "YC 曲库与 YC 在线解密播放模块由 by耗子 贡献\n" +
                     "此软件免费开源，请勿付费获取\n" +
                     "版本：" + BuildConfig.VERSION_NAME
             )
@@ -9623,6 +9672,7 @@ class MainActivity : AppCompatActivity() {
             else -> IgebaCatalog.PAGE_SIZE
         }
         val key = BrowseCacheKey(
+            library.muse,
             requestedMode,
             requestedParam,
             requestedLanguage,
@@ -9638,28 +9688,32 @@ class MainActivity : AppCompatActivity() {
             prefetchBrowseNeighbors(key, cached.total)
             return
         }
-        requestBrowsePage(key, requestVersion, true)
+        requestBrowsePage(key, requestVersion)
     }
 
-    private fun browseCountKey(key: BrowseCacheKey): String =
-        listOf(key.mode, key.param, key.language, key.searchQuery).joinToString("\u0001")
+    private fun browseCountKey(key: BrowseCacheKey): BrowseCacheKey = key.copy(page = 0, pageSize = 0)
 
-    private fun requestBrowsePage(key: BrowseCacheKey, requestVersion: Int, display: Boolean) {
-        if (display) synchronized(browseDisplayRequests) { browseDisplayRequests[key] = requestVersion }
-        synchronized(browseRequestsInFlight) {
-            if (!browseRequestsInFlight.add(key)) return
-        }
-        io.execute(Runnable {
-            try {
-                val result = queryBrowsePage(key)
-                synchronized(browsePageCache) { browsePageCache[key] = result }
-                val displayVersion = synchronized(browseDisplayRequests) { browseDisplayRequests.remove(key) }
-                if (displayVersion != null) main.post { applyBrowsePage(key, result, displayVersion) }
-                prefetchBrowseNeighbors(key, result.total)
-            } finally {
-                synchronized(browseRequestsInFlight) { browseRequestsInFlight.remove(key) }
+    private fun requestBrowsePage(key: BrowseCacheKey, displayVersion: Int? = null) {
+        if (displayVersion != null) browseDisplayRequests[key] = displayVersion
+        if (!browseRequestsInFlight.add(key)) return
+        io.execute {
+            val result = if (key.catalog === library.muse) runCatching { queryBrowsePage(key) } else null
+            main.post {
+                browseRequestsInFlight.remove(key)
+                val version = browseDisplayRequests.remove(key)
+                if (isFinishing || isDestroyed || key.catalog !== library.muse) return@post
+                result?.onSuccess { page ->
+                    synchronized(browsePageCache) { browsePageCache[key] = page }
+                    // 后台预取只缓存相邻页，避免递归查询整套曲库。
+                    if (version != null && applyBrowsePage(key, page, version)) {
+                        prefetchBrowseNeighbors(key, page.total)
+                    }
+                }?.onFailure {
+                    Log.w(TAG, "曲库分页读取失败", it)
+                    if (version == browseRequestVersion) toast("读取歌曲列表失败")
+                }
             }
-        })
+        }
     }
 
     private fun queryBrowsePage(key: BrowseCacheKey): BrowsePageResult {
@@ -9671,47 +9725,47 @@ class MainActivity : AppCompatActivity() {
             val countKey = browseCountKey(key)
             var total = synchronized(browseCountCache) { browseCountCache[countKey] } ?: -1
             val offset = key.page * key.pageSize
-            if (library.muse.isAvailable()) {
+            if (key.catalog.isAvailable()) {
                 when (key.mode) {
                     "hot" -> {
-                        songs = library.muse.hotSongs(offset, key.pageSize)
-                        if (total < 0) total = library.muse.songCount()
+                        songs = key.catalog.hotSongs(offset, key.pageSize)
+                        if (total < 0) total = key.catalog.songCount()
                     }
 
                     "guess" -> {
-                        songs = library.muse.hotSongs(offset, key.pageSize)
-                        if (total < 0) total = library.muse.songCount()
+                        songs = key.catalog.hotSongs(offset, key.pageSize)
+                        if (total < 0) total = key.catalog.songCount()
                     }
 
                     "rank" -> {
-                        songs = library.muse.rankSongs(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.rankSongCount(key.param)
+                        songs = key.catalog.rankSongs(key.param, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.rankSongCount(key.param)
                     }
 
                     "language" -> {
-                        songs = library.muse.songsByLanguage(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countByLanguage(key.param)
+                        songs = key.catalog.songsByLanguage(key.param, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countByLanguage(key.param)
                     }
 
                     "wordcount" -> {
                         val wc = parseIntSafe(key.param, 0)
-                        songs = library.muse.songsByWordCount(wc, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countByWordCount(wc)
+                        songs = key.catalog.songsByWordCount(wc, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countByWordCount(wc)
                     }
 
                     "singer" -> {
-                        songs = library.muse.songsBySingerName(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSongsBySingerName(key.param)
+                        songs = key.catalog.songsBySingerName(key.param, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countSongsBySingerName(key.param)
                     }
 
                     "singer_id" -> {
-                        songs = library.muse.songsBySinger(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSongsBySinger(key.param)
+                        songs = key.catalog.songsBySinger(key.param, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countSongsBySinger(key.param)
                     }
 
                     "singer_id_search" -> {
-                        songs = library.muse.searchSongsBySinger(key.param, key.searchQuery, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSearchSongsBySinger(key.param, key.searchQuery)
+                        songs = key.catalog.searchSongsBySinger(key.param, key.searchQuery, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countSearchSongsBySinger(key.param, key.searchQuery)
                     }
 
 
@@ -9723,7 +9777,7 @@ class MainActivity : AppCompatActivity() {
 
                     "playlist" -> {
                         // 歌单查询(通过歌单名称查找 ID)
-                        val plist: MutableList<Array<String?>> = library.muse.playlists(0, 100)
+                        val plist: MutableList<Array<String?>> = key.catalog.playlists(0, 100)
                         var playlistId = ""
                         for (p in plist) {
                             if (key.param == p[1]) {
@@ -9732,8 +9786,8 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         if (!playlistId.isEmpty()) {
-                            songs = library.muse.songsInPlaylist(playlistId, offset, key.pageSize)
-                            if (total < 0) total = library.muse.playlistSongCount(playlistId)
+                            songs = key.catalog.songsInPlaylist(playlistId, offset, key.pageSize)
+                            if (total < 0) total = key.catalog.playlistSongCount(playlistId)
                         } else {
                             songs = ArrayList<Song>()
                             total = 0
@@ -9741,13 +9795,13 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     "playlist_id" -> {
-                        songs = library.muse.songsInPlaylist(key.param, offset, key.pageSize)
-                        if (total < 0) total = library.muse.playlistSongCount(key.param)
+                        songs = key.catalog.songsInPlaylist(key.param, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.playlistSongCount(key.param)
                     }
 
                     "playlist_id_search" -> {
-                        songs = library.muse.searchSongsInPlaylist(key.param, key.searchQuery, offset, key.pageSize)
-                        if (total < 0) total = library.muse.countSearchSongsInPlaylist(key.param, key.searchQuery)
+                        songs = key.catalog.searchSongsInPlaylist(key.param, key.searchQuery, offset, key.pageSize)
+                        if (total < 0) total = key.catalog.countSearchSongsInPlaylist(key.param, key.searchQuery)
                     }
                 }
             }
@@ -9757,17 +9811,18 @@ class MainActivity : AppCompatActivity() {
             return BrowsePageResult(attachedSongs, total)
     }
 
-    private fun applyBrowsePage(key: BrowseCacheKey, result: BrowsePageResult, requestVersion: Int) {
-        if (requestVersion != browseRequestVersion || key.mode != browseMode ||
+    private fun applyBrowsePage(key: BrowseCacheKey, result: BrowsePageResult, requestVersion: Int): Boolean {
+        if (key.catalog !== library.muse || requestVersion != browseRequestVersion || key.mode != browseMode ||
             key.param != browseParam.orEmpty() || key.page != browsePage ||
             key.language != searchLanguage || key.searchQuery != activeSearchQuery
-        ) return
+        ) return false
         browseTotalCount = result.total
         browseTotalPages = (result.total + key.pageSize - 1) / key.pageSize
         visibleSongs.clear()
         visibleSongs.addAll(result.songs)
         renderSongList()
         updatePageInfo()
+        return true
     }
 
     private fun prefetchBrowseNeighbors(key: BrowseCacheKey, total: Int) {
@@ -9777,7 +9832,7 @@ class MainActivity : AppCompatActivity() {
             .forEach { page ->
                 val neighbor = key.copy(page = page)
                 val cached = synchronized(browsePageCache) { browsePageCache.containsKey(neighbor) }
-                if (!cached) requestBrowsePage(neighbor, browseRequestVersion, false)
+                if (!cached) requestBrowsePage(neighbor)
             }
     }
 

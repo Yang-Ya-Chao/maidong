@@ -2,6 +2,7 @@ package com.local.ktv
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -182,7 +183,8 @@ internal class AccountDialogLayout(private val activity: Activity) {
     private fun showKeyboard(editor: EditText) {
         editor.post {
             if (!editor.hasFocus() || !editor.hasWindowFocus()) return@post
-            activity.getSystemService(InputMethodManager::class.java)?.showSoftInput(editor, 0)
+            val inputMethod = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            inputMethod?.showSoftInput(editor, 0)
         }
     }
 }
