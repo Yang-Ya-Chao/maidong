@@ -9051,7 +9051,9 @@ class MainActivity : AppCompatActivity() {
                 if (onCancel != null) {
                     databaseCancelButton?.requestFocus()
                     overlay.post {
-                        if (overlay.visibility == View.VISIBLE && databaseCancelButton?.visibility == View.VISIBLE) {
+                        if (overlay.visibility == View.VISIBLE && databaseCancelButton?.visibility == View.VISIBLE &&
+                            databaseRetryButton?.visibility != View.VISIBLE
+                        ) {
                             databaseCancelButton?.requestFocus()
                         }
                     }
@@ -9110,6 +9112,8 @@ class MainActivity : AppCompatActivity() {
     private fun linkCatalogRecoveryButtons() {
         val retry = databaseRetryButton ?: return
         val fallback = databaseCancelButton ?: return
+        retry.isFocusableInTouchMode = true
+        fallback.isFocusableInTouchMode = true
         retry.nextFocusUpId = fallback.id
         retry.nextFocusDownId = fallback.id
         fallback.nextFocusUpId = retry.id
