@@ -508,6 +508,23 @@ class MainActivity : AppCompatActivity() {
         // Keep initialization on the loading state until the external catalog is ready.
         // 新歌源在工作线程请求，不依赖旧 JS Bridge。
         initializeDatabase()
+        // 在线状态长连接的封禁/踢下线推送：切主线程弹提示并回到登录入口
+        YcPresence.onBanned = { reason ->
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                toast("账号已被封禁：$reason")
+                YcAccount.clear()
+                showDatabaseAuthFailure()
+            }
+        }
+        YcPresence.onKicked = { reason ->
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                toast("已下线：$reason")
+                YcAccount.clear()
+                showDatabaseAuthFailure()
+            }
+        }
         if (library.catalogSource != SongLibrary.CATALOG_SOURCE_YC && YcAccount.remembered) {
             io.execute {
                 if (YcAccount.tryAutoLogin(applicationContext)) {
@@ -517,6 +534,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // 启动即恢复已保存的 YC 曲库时，按「已登录 + YC 曲库」条件建立在线长连接
+        YcAccount.markCatalogActive(library.catalogSource == SongLibrary.CATALOG_SOURCE_YC)
         startRemoteServer()
         updateMobileQrOverlay()
         main.postDelayed(remoteNetworkMonitor, 5000)
@@ -551,6 +570,8 @@ class MainActivity : AppCompatActivity() {
                 if (ycMode && !YcAccount.tryAutoLogin(applicationContext)) false
                 else library.muse.open()
             }.onFailure { Log.e(TAG, "曲库初始化失败", it) }
+            // YC 曲库启动初始化成功后（含自动重登），同步在线状态长连接
+            if (ycMode) YcAccount.markCatalogActive(true)
             val ok = opened.getOrDefault(false)
             val authFailed = ycMode && !YcAccount.loggedIn
             val bootstrapError = opened.exceptionOrNull()
@@ -772,6 +793,8 @@ class MainActivity : AppCompatActivity() {
         SongOkDownloadManager.orderSnapshot = null
         SongOkDownloadManager.reclaimCache = null
         if (libraryDelegate.isInitialized()) library.muse.close()
+        // 退出前主动断开在线状态长连接，让服务端立即标记离线（否则要等 45 秒心跳超时）
+        YcPresence.stop()
         stateIo.shutdown()
         runCatching { stateIo.awaitTermination(2, TimeUnit.SECONDS) }
         if (::stateDatabase.isInitialized) stateDatabase.close()
@@ -8538,6 +8561,8 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
                 val previous = library.activateCatalog(source, candidate)
+                // 曲库切换后同步在线状态长连接：仅 YC 曲库 + 已登录才保持连接
+                YcAccount.markCatalogActive(yc)
                 resetCatalogPlayback()
                 synchronized(browsePageCache) { browsePageCache.clear() }
                 synchronized(browseCountCache) { browseCountCache.clear() }
@@ -9136,6 +9161,8 @@ class MainActivity : AppCompatActivity() {
     }
     private fun restoreIgebaCatalog() {
         library.selectCatalogSource(SongLibrary.CATALOG_SOURCE_IGEBA)
+        // 退回 i歌霸曲库即断开在线状态长连接，不再占用服务端连接
+        YcAccount.markCatalogActive(false)
         resetCatalogPlayback()
         initializeDatabase()
     }

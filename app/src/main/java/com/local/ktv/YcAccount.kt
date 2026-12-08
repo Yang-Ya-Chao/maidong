@@ -87,10 +87,33 @@ object YcAccount {
     /** 用户信息变动回调（扣点刷新点数用）；回调跑在触发线程，UI 方自行切主线程 */
     @Volatile var onUserChanged: (() -> Unit)? = null
 
+    /**
+     * 当前曲库是否为 YC，由 MainActivity 在曲库切换/恢复后同步过来。
+     * 避免直接依赖 SongLibrary 实例，YcAccount 保持独立。
+     */
+    @Volatile private var ycCatalogActive = false
+
     fun applyLogin(user: YcUserInfo) {
         this.user = user
         this.userId = user.id
         this.account = user.account
+        syncPresence()
+    }
+
+    /**
+     * 按「已登录 YC 账号 + 当前曲库为 YC」双条件同步在线状态长连接。
+     *
+     * 只有真正在用 YC 曲库时才占用服务端连接；停留在 i歌霸曲库时不建立长连接，
+     * 不干扰原作者的曲库流程。幂等，可重复调用（登录、切曲库、启动恢复时都会调）。
+     */
+    fun syncPresence() {
+        if (loggedIn && ycCatalogActive) YcPresence.start(userId) else YcPresence.stop()
+    }
+
+    /** MainActivity 在曲库切换/恢复后告知当前是否处于 YC 曲库，并同步长连接。 */
+    fun markCatalogActive(yc: Boolean) {
+        ycCatalogActive = yc
+        syncPresence()
     }
 
     /** 扣点后用 GET_USER 最新信息原地更新 */
@@ -102,6 +125,7 @@ object YcAccount {
     }
 
     fun clear() {
+        YcPresence.stop()
         user = null
         userId = 0
         account = ""
