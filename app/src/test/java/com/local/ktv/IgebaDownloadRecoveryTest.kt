@@ -5,6 +5,52 @@ import org.junit.Test
 import java.io.IOException
 
 class IgebaDownloadRecoveryTest {
+    @Test fun emptyAddressRequiresOneOrderBeforeRetry() {
+        var notified = false
+        val address = resolveDownloadAddress({ notified = true }, { fail() }) {
+            if (!notified) throw MissingSongAddress()
+            "ok"
+        }
+        assertEquals("ok", address)
+    }
+
+    @Test fun staleSessionResyncsAfterLogin() {
+        val events = mutableListOf<String>()
+        val result = resolveDownloadAddress({ events.add("order") }, { events.add("login") }) {
+            events.add("address")
+            if (events.size < 6) throw MissingSongAddress()
+            "ok"
+        }
+        assertEquals("ok", result)
+        assertEquals(listOf("address", "order", "address", "login", "order", "address"), events)
+    }
+
+    @Test fun emptyAddressStopsAfterOneLogin() {
+        var attempts = 0
+        try {
+            resolveDownloadAddress<String>({}, {}) {
+                attempts++
+                throw MissingSongAddress()
+            }
+        } catch (_: MissingSongAddress) {
+            assertEquals(3, attempts)
+            return
+        }
+        fail()
+    }
+
+    @Test fun ordinaryErrorsDoNotSyncQueue() {
+        try {
+            resolveDownloadAddress({ fail() }, { fail() }) { throw IOException("拒绝") }
+        } catch (error: IOException) {
+            assertEquals("拒绝", error.message)
+        }
+    }
+
+    @Test fun preserveQueueAndConcurrentDownloads() {
+        assertEquals(listOf("01", "01", "2", "3", "4"),
+            downloadOrders(listOf("01", "01", "bad"), listOf("2", "01", "3"), "4"))
+    }
     @Test fun expiredUrlsRefreshTwiceThenReloginOnceAndStop() {
         val events = mutableListOf<String>()
         val recovery = IgebaDownloadRecovery({ events.add("order") },

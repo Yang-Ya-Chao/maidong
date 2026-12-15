@@ -98,6 +98,7 @@ object IgebaApiClient {
         val code = rights.optInt("Code", Int.MIN_VALUE)
         if (code != 0 && code != 1) throw IOException(rights.optString("Reason", "歌源未提供播放权限"))
         val url = result.optString("FileUrl")
+        if (code == 1 && url.isBlank()) throw MissingSongAddress()
         require(url.startsWith("http://") || url.startsWith("https://")) { "歌源未返回播放地址" }
         return MediaAddress(songNumber, url, result.optInt("VoiceChannel", 0),
             code, rights.optString("Reason"))

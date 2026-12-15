@@ -25,6 +25,7 @@ object SongOkDownloadManager {
     private class Job(val filename: String, var destination: SongStorage.Choice = SongStorage.choice(),
                       val source: OpenListConfig? = null, val cloud: OpenListConfig? = null,
                       val copyExisting: Boolean = false) {
+        @Volatile var activeDownload: Pair<Long, String>? = null
         var staging: File? = null
         val cancelled = AtomicBoolean(false)
         val readersStopped = AtomicBoolean(false)
@@ -64,6 +65,7 @@ object SongOkDownloadManager {
     private val rangeIo = Executors.newFixedThreadPool(6)
     @Volatile private var resetting = false
     @Volatile internal var reclaimCache: ((SongStorage.Choice, Long) -> Unit)? = null
+    private val orderLock = Any()
     @Volatile internal var orderSnapshot: (() -> List<String>)? = null
 
     /** Cancel and drain writers before clearing local files; never delete USB files here. */
@@ -403,15 +405,45 @@ object SongOkDownloadManager {
         synchronized(job) { job.inFlight.clear() }
         val downloadSession = IgebaAccount.session ?: throw IOException("请先登录 i歌霸账号")
         val userId = downloadSession.userId
+        job.activeDownload = userId to number
+        fun checkDownload() {
+            if (job.cancelled.get()) throw IOException("下载已暂停")
+            check(IgebaAccount.session?.userId == userId) { "账号已变更，请重试下载" }
+        }
+        fun notifyOrder() {
+            synchronized(orderLock) {
+                checkDownload()
+                val snapshot = java.util.concurrent.FutureTask { orderSnapshot?.invoke().orEmpty() }
+                android.os.Handler(android.os.Looper.getMainLooper()).post(snapshot)
+                val queue = snapshot.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                val active = jobs.values.filterNot { it.cancelled.get() }.mapNotNull { task ->
+                    task.activeDownload?.takeIf { it.first == userId }?.second
+                }
+                val orders = downloadOrders(queue, active, number)
+                checkDownload()
+                IgebaApiClient.post("NOTIFY_MYORDER", JSONObject()
+                    .put("UserId", userId).put("Action", 1)
+                    .put("SongNumbers", number).put("Orders", orders.joinToString(",")), true)
+            }
+        }
+        fun resolveAddress(): IgebaApiClient.MediaAddress {
+            checkDownload()
+            val expected = IgebaAccount.session ?: throw IOException("请先登录 i歌霸账号")
+            check(expected.userId == userId) { "账号已变更，请重试下载" }
+            return resolveDownloadAddress(::notifyOrder, {
+                checkDownload()
+                IgebaAccount.relogin(expected)
+            }) {
+                checkDownload()
+                IgebaApiClient.address(number, userId)
+            }
+        }
         var address = try {
-            IgebaApiClient.address(number, userId)
+            resolveAddress()
         } catch (error: IgebaApiClient.HttpStatusException) {
             if (error.statusCode != 403 || job.cancelled.get()) throw error
             IgebaAccount.relogin(downloadSession)
-            if (job.cancelled.get()) throw IOException("下载已暂停")
-            check(IgebaAccount.session?.userId == userId) { "账号已变更，请重试下载" }
-            android.util.Log.i("SongOkDownload", "歌曲取址返回 403，已恢复当前账号登录并重试")
-            IgebaApiClient.address(number, userId)
+            resolveAddress()
         }
         val addressLock = Any()
         var exclusive=false
@@ -427,24 +459,10 @@ object SongOkDownloadManager {
             mediaTotal=result.total
             return result
         }
-        fun notifyOrder() {
-            val snapshot = java.util.concurrent.FutureTask {
-                orderSnapshot?.invoke().orEmpty()
-                    .filter { it.matches(Regex("\\d{1,16}")) }.toMutableList()
-            }
-            android.os.Handler(android.os.Looper.getMainLooper()).post(snapshot)
-            val orders = snapshot.get(5, java.util.concurrent.TimeUnit.SECONDS)
-            if (number !in orders) orders.add(number)
-            IgebaApiClient.post("NOTIFY_MYORDER", JSONObject()
-                .put("UserId", userId).put("Action", 1)
-                .put("SongNumbers", number).put("Orders", orders.joinToString(",")), true)
-        }
+        // 分片地址过期时也要保留其他下载任务的队列。
         val recovery = IgebaDownloadRecovery(
             notifyOrder = { notifyOrder() },
-            refreshAddress = {
-                check(IgebaAccount.session?.userId == userId) { "账号已变更，请重试下载" }
-                address = IgebaApiClient.address(number, userId)
-            },
+            refreshAddress = { address = resolveAddress() },
             relogin = {
                 if (job.cancelled.get()) throw IOException("下载已暂停")
                 IgebaAccount.relogin(downloadSession)
