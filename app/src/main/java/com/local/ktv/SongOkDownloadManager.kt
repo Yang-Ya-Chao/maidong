@@ -42,7 +42,8 @@ object SongOkDownloadManager {
         val callbacks = CopyOnWriteArrayList<DownloadCallback>()
         @Volatile var connection: HttpURLConnection? = null
         @Volatile var transferred = 0L
-        @Volatile var startedAt = 0L
+        val rate = TransferRate()
+        @Volatile var fetchingRanges = false
         @Volatile var total = 0L
         @Volatile var received = 0L
         @Volatile var progress = 0
@@ -50,8 +51,7 @@ object SongOkDownloadManager {
     fun transferStatus(song: Song): Pair<Int, Long>? {
         val job = jobs[key(song)]?.takeUnless { it.cancelled.get() } ?: return null
         return synchronized(job) {
-        val elapsed = (System.nanoTime() - job.startedAt).coerceAtLeast(1L)
-        val speed = if (job.startedAt == 0L) 0L else (job.transferred * 1_000_000_000.0 / elapsed).toLong()
+        val speed = job.rate.bytesPerSecond()
         val percent = if (job.total > 0) ((job.received + job.inFlight.values.sum()) * 100 / job.total).toInt().coerceIn(0, 99) else job.progress
         percent to speed
         }
@@ -62,7 +62,18 @@ object SongOkDownloadManager {
     private val locks = ConcurrentHashMap<String, Any>()
     private val spaceBudget = DownloadSpaceBudget()
     private val io = Executors.newFixedThreadPool(3)
-    private val rangeIo = Executors.newFixedThreadPool(6)
+    private val rangeIo = Executors.newFixedThreadPool(RangeBudget.TOTAL)
+    @Volatile private var playingId: String? = null
+
+    fun prioritize(song: Song?) {
+        playingId = song?.let { key(it) }
+    }
+
+    private fun rangeLimit(id: String): Int {
+        val active = jobs.entries.filter { it.value.fetchingRanges && !it.value.cancelled.get() }
+            .sortedBy { it.value.createdAt }.map { it.key }
+        return RangeBudget.limit(id, active, playingId)
+    }
     @Volatile private var resetting = false
     @Volatile internal var reclaimCache: ((SongStorage.Choice, Long) -> Unit)? = null
     private val orderLock = Any()
@@ -260,7 +271,7 @@ object SongOkDownloadManager {
                     if (attemptStopped?.get() == true || job.cancelled.get()) throw IOException("下载已暂停")
                     if(n < 0) throw IOException("媒体分段不完整")
                     synchronized(job) {
-                        if (job.startedAt == 0L) job.startedAt = System.nanoTime()
+                        job.rate.record(n)
                         job.transferred += n
                         job.total = total
                         if (reportRange) job.inFlight[start] = (at + n).toLong()
@@ -373,8 +384,10 @@ object SongOkDownloadManager {
                 val writeStarted = System.nanoTime()
                 output.write(buffer, 0, count)
                 job.writeNanos += System.nanoTime() - writeStarted
-                if (job.startedAt == 0L) job.startedAt = System.nanoTime()
-                job.transferred += count
+                synchronized(job) {
+                    job.rate.record(count)
+                    job.transferred += count
+                }
                 job.received = received + count
                 job.total = size
                 received += count
@@ -533,6 +546,8 @@ object SongOkDownloadManager {
             if(offset==0L) { output.write(initialProbe.bytes); offset=initialProbe.bytes.size.toLong(); checkSpace() }
             output.position(offset)
             synchronized(job) { job.received = offset; job.total = initialProbe.total }
+            val id = key(song)
+            job.fetchingRanges = true
             try {
                 OrderedRangePrefetch.transfer(offset, initialProbe.total, CHUNK, rangeIo,
                     { job.cancelled.get() || attemptStopped.get() },
@@ -548,8 +563,9 @@ object SongOkDownloadManager {
                         synchronized(job) { job.received = offset; job.inFlight.remove(start) }
                         checkSpace()
                         progress(song, job, (offset * 100 / initialProbe.total).toInt())
-                    })
+                    }, limit = { rangeLimit(id) })
             } finally {
+                job.fetchingRanges = false
                 attemptStopped.set(true)
                 job.connections.forEach { it.disconnect() }
             }

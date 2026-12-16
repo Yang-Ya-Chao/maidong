@@ -214,7 +214,10 @@ class MainActivity : AppCompatActivity() {
      * @return 当前播放的歌曲,未播放时返回 null
      */
     var currentSong: Song? = null
-        private set
+        private set(value) {
+            field = value
+            SongOkDownloadManager.prioritize(value)
+        }
     private var currentVocalPath = ""
     private var lyricCurrent: TextView? = null
     private var lyricNext: TextView? = null
